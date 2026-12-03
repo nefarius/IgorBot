@@ -107,11 +107,6 @@ public class GuildConfigEntity : IEntity
     [SuppressMessage("ReSharper", "UnusedMember.Global")]
     public string ID { get; set; } = null!;
 
-    object IEntity.GenerateNewID()
-    {
-        return GenerateNewID();
-    }
-
     [SuppressMessage("ReSharper", "InconsistentNaming")]
     public string GenerateNewID()
     {

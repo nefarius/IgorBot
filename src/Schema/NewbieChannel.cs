@@ -41,11 +41,6 @@ internal sealed class NewbieChannel : IEntity
     [BsonId]
     public string ID { get; set; } = null!;
 
-    object IEntity.GenerateNewID()
-    {
-        return GenerateNewID();
-    }
-
     public override string ToString()
     {
         return $"Channel {ChannelName} ({ChannelId})";

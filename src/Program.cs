@@ -33,6 +33,7 @@ IHostBuilder builder = Host.CreateDefaultBuilder(args)
                 "ConnectionStrings:MongoDB is required in configuration but is missing or empty.");
         }
 
+        EntityIdGenerators.Register();
         DB db = DB.InitAsync("IgorBot", MongoClientSettings.FromConnectionString(connectionString))
             .GetAwaiter()
             .GetResult();

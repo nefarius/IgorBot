@@ -71,11 +71,6 @@ internal sealed class StrangerApplicationEmbed : IEntity
     [SuppressMessage("ReSharper", "InconsistentNaming")]
     public string ID { get; set; } = null!;
 
-    object IEntity.GenerateNewID()
-    {
-        return GenerateNewID();
-    }
-
     public bool HasDefaultID()
     {
         return string.IsNullOrEmpty(ID);

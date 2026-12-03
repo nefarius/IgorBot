@@ -60,11 +60,6 @@ internal sealed partial class GuildMember : IEntity
             button.Label,
             !button.Enabled);
 
-    object IEntity.GenerateNewID()
-    {
-        return GenerateNewID();
-    }
-
     [SuppressMessage("ReSharper", "InconsistentNaming")]
     public string GenerateNewID()
     {
