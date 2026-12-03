@@ -85,7 +85,9 @@ internal sealed class SystemOneCommands(ISystemOneProbe probe, IGuildConfigServi
                         }
 
                         DiscordMember bot = await ctx.RequireGuild().GetMemberAsync(ctx.Client.CurrentUser!.Id, true);
-                        DiscordPermissions permissions = await channel.GetPermissionsForMemberAsync(bot, true);
+                        // Calculate from cached channel and role data. A fresh REST lookup throws when
+                        // VIEW_CHANNEL is missing, which would hide the permission result below.
+                        DiscordPermissions permissions = await channel.GetPermissionsForMemberAsync(bot);
                         return permissions.HasPermission(DiscordPermission.ViewChannel) &&
                                permissions.HasPermission(DiscordPermission.ReadMessageHistory) &&
                                permissions.HasPermission(DiscordPermission.SendMessages) &&
