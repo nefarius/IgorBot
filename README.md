@@ -2,7 +2,7 @@
 
 [![Docker Image CI](https://github.com/nefarius/IgorBot/actions/workflows/docker-image.yml/badge.svg)](https://github.com/nefarius/IgorBot/actions/workflows/docker-image.yml)
 [![.NET Tests](https://github.com/nefarius/IgorBot/actions/workflows/dotnet-tests.yml/badge.svg)](https://github.com/nefarius/IgorBot/actions/workflows/dotnet-tests.yml)
-[![Requirements](https://img.shields.io/badge/Requirements-.NET%2010.0-blue.svg)](https://github.com/dotnet/core/blob/main/release-notes/10.0/supported-os.md)
+[![Requirements](https://img.shields.io/badge/Requirements-.NET%2011.0-blue.svg)](https://github.com/dotnet/core/blob/main/release-notes/11.0/supported-os.md)
 [![Docker Pulls](https://img.shields.io/docker/pulls/containinger/igor-bot)](https://hub.docker.com/r/containinger/igor-bot)
 
 Discord bot for member onboarding, moderator review, optional System One screening, and honeypot enforcement.
@@ -152,7 +152,7 @@ Administrators can inspect settings with `/config view`, test screening with `/s
 
 ## Local development
 
-Install the .NET 10 SDK and make a MongoDB server available. The default connection string targets the Docker service name; override it when running the app directly:
+Install the .NET 11 SDK and make a MongoDB server available. The default connection string targets the Docker service name; override it when running the app directly:
 
 ```bash
 dotnet user-secrets set --project src/IgorBot.csproj "Bot:Discord:Token" "YOUR_BOT_TOKEN"

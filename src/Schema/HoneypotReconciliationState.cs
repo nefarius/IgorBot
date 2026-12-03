@@ -54,11 +54,6 @@ internal sealed class HoneypotReconciliationState : IEntity
     [BsonId]
     public string ID { get; set; } = null!;
 
-    object IEntity.GenerateNewID()
-    {
-        return GenerateNewID();
-    }
-
     [SuppressMessage("ReSharper", "InconsistentNaming")]
     public string GenerateNewID()
     {

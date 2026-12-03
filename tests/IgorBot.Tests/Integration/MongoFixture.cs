@@ -1,5 +1,7 @@
 using EphemeralMongo;
 
+using IgorBot.Schema;
+
 using MongoDB.Driver;
 using MongoDB.Entities;
 
@@ -38,8 +40,11 @@ public sealed class MongoFixture : IAsyncLifetime
     ///     Creates and returns a <see cref="DB" /> instance backed by a freshly-named
     ///     database so each test class gets full isolation.
     /// </summary>
-    public async Task<DB> CreateDatabaseAsync(string name) =>
-        await DB.InitAsync(name, MongoClientSettings.FromConnectionString(ConnectionString));
+    public async Task<DB> CreateDatabaseAsync(string name)
+    {
+        EntityIdGenerators.Register();
+        return await DB.InitAsync(name, MongoClientSettings.FromConnectionString(ConnectionString));
+    }
 }
 
 /// <summary>Marks test classes that share the <see cref="MongoFixture" /> instance.</summary>

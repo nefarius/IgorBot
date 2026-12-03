@@ -85,7 +85,7 @@ internal sealed class SystemOneCommands(ISystemOneProbe probe, IGuildConfigServi
                         }
 
                         DiscordMember bot = await ctx.RequireGuild().GetMemberAsync(ctx.Client.CurrentUser!.Id, true);
-                        DiscordPermissions permissions = channel.PermissionsFor(bot);
+                        DiscordPermissions permissions = await channel.GetPermissionsForMemberAsync(bot, true);
                         return permissions.HasPermission(DiscordPermission.ViewChannel) &&
                                permissions.HasPermission(DiscordPermission.ReadMessageHistory) &&
                                permissions.HasPermission(DiscordPermission.SendMessages) &&

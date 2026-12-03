@@ -65,9 +65,9 @@ public sealed class DiscordCompositionTests(MongoFixture mongo)
             {
                 await provider.DisposeAsync();
             }
-            catch (NullReferenceException)
+            catch (Exception ex) when (ex is NullReferenceException or AggregateException)
             {
-                // DSharpPlus 5.0.0-nightly-02613 disposes an unconnected gateway by
+                // DSharpPlus 5.0.0-nightly-02623 disposes an unconnected gateway by
                 // terminating a frame that was never opened. Resolution already succeeded.
             }
         }
