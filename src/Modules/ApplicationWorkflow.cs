@@ -103,7 +103,7 @@ internal partial class ApplicationWorkflow(
                         }
                         catch (NotFoundException)
                         {
-                            await ReportMissingEntryAsync(args, "Member not found in Guild!");
+                            await ReportMissingEntryAsync(args, "Member not found in Guild!", sender, dbMember);
                             break;
                         }
 
@@ -286,9 +286,18 @@ internal partial class ApplicationWorkflow(
     ///     Keeps the panel embed and drops every button, then reports the lookup failure ephemerally.
     ///     A content-only edit would replace the embed, which is what made a stale click look like the panel vanished.
     /// </summary>
-    private async Task ReportMissingEntryAsync(ComponentInteractionCreatedEventArgs args, string error)
+    private async Task ReportMissingEntryAsync(ComponentInteractionCreatedEventArgs args, string error,
+        DiscordClient? client = null, GuildMember? member = null)
     {
-        await args.Interaction.EditOriginalResponseAsync(BuildInertWidget(args.Message));
+        if (client is not null && member is not null)
+        {
+            // Persisted state under the widget gate, so a concurrent final-status refresh is preserved.
+            await member.RespondToInteractionInert(args, client, db);
+        }
+        else
+        {
+            await args.Interaction.EditOriginalResponseAsync(BuildInertWidget(args.Message));
+        }
 
         // The panel is already inert. A follow-up failure must not reach the outer catch,
         // which would put the original buttons back via BuildRestoredWidget.

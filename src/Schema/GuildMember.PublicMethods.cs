@@ -726,6 +726,21 @@ internal sealed partial class GuildMember
     }
 
     /// <summary>
+    ///     Responds to an interaction with the persisted status embed and no buttons. Runs under the member's
+    ///     widget gate and reloads first, so a final status published by a concurrent refresh is not overwritten
+    ///     with the embed captured at click time.
+    /// </summary>
+    public Task RespondToInteractionInert(ComponentInteractionCreatedEventArgs args, DiscordClient client, DB db)
+    {
+        return WithApplicationWidgetGateAsync(async () =>
+        {
+            GuildMember source = await db.Find<GuildMember>().OneAsync(ID) ?? this;
+            await args.Interaction.EditOriginalResponseAsync(
+                new DiscordWebhookBuilder().AddEmbed(source.GetStatusWidget(client)));
+        });
+    }
+
+    /// <summary>
     ///     Updates the application widget with the last status and removes the application association with this member from
     ///     the DB.
     /// </summary>
