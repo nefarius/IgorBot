@@ -616,14 +616,9 @@ internal sealed partial class GuildMember
 
             DiscordMessageBuilder messageBuilder = new DiscordMessageBuilder().AddEmbed(initialEmbed);
 
-            if (!HasLeftGuild)
+            foreach (IReadOnlyList<DiscordButtonComponent> row in GetStatusWidgetButtonRows(application, true))
             {
-                messageBuilder.AddActionRowComponent(ButtonComponents);
-            }
-
-            if (!HasLeftGuild && application.ButtonComponents.Any())
-            {
-                messageBuilder.AddActionRowComponent(application.ButtonComponents);
+                messageBuilder.AddActionRowComponent(row);
             }
 
             // Add action buttons to message
@@ -697,14 +692,9 @@ internal sealed partial class GuildMember
 
         status.AddEmbed(statusEmbed);
 
-        if (!HasLeftGuild && ButtonComponents.Any())
+        foreach (IReadOnlyList<DiscordButtonComponent> row in GetStatusWidgetButtonRows(Application, !isDeleted))
         {
-            status.AddActionRowComponent(ButtonComponents);
-        }
-
-        if (!isDeleted && Application.ButtonComponents.Any())
-        {
-            status.AddActionRowComponent(Application.ButtonComponents);
+            status.AddActionRowComponent(row);
         }
 
         DiscordGuild guild = client.Guilds[GuildId];

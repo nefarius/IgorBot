@@ -103,8 +103,7 @@ internal partial class ApplicationWorkflow(
                         }
                         catch (NotFoundException)
                         {
-                            await args.Interaction.EditOriginalResponseAsync(
-                                new DiscordWebhookBuilder().WithContent("Member not found in Guild!"));
+                            await ReportMissingEntryAsync(args, "Member not found in Guild!");
                             break;
                         }
 
