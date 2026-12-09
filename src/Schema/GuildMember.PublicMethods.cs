@@ -616,14 +616,9 @@ internal sealed partial class GuildMember
 
             DiscordMessageBuilder messageBuilder = new DiscordMessageBuilder().AddEmbed(initialEmbed);
 
-            if (!HasLeftGuild)
+            foreach (IReadOnlyList<DiscordButtonComponent> row in GetStatusWidgetButtonRows(application, true))
             {
-                messageBuilder.AddActionRowComponent(ButtonComponents);
-            }
-
-            if (!HasLeftGuild && application.ButtonComponents.Any())
-            {
-                messageBuilder.AddActionRowComponent(application.ButtonComponents);
+                messageBuilder.AddActionRowComponent(row);
             }
 
             // Add action buttons to message
@@ -697,14 +692,9 @@ internal sealed partial class GuildMember
 
         status.AddEmbed(statusEmbed);
 
-        if (!HasLeftGuild && ButtonComponents.Any())
+        foreach (IReadOnlyList<DiscordButtonComponent> row in GetStatusWidgetButtonRows(Application, !isDeleted))
         {
-            status.AddActionRowComponent(ButtonComponents);
-        }
-
-        if (!isDeleted && Application.ButtonComponents.Any())
-        {
-            status.AddActionRowComponent(Application.ButtonComponents);
+            status.AddActionRowComponent(row);
         }
 
         DiscordGuild guild = client.Guilds[GuildId];
@@ -732,6 +722,37 @@ internal sealed partial class GuildMember
             bool panelMatchesApplication = source.Application?.MessageId == args.Message.Id;
             await args.Interaction.EditOriginalResponseAsync(
                 source.GetInteractionResponse(client, panelMatchesApplication));
+        });
+    }
+
+    /// <summary>
+    ///     Responds to an interaction with the persisted status embed and no buttons. Runs under the member's
+    ///     widget gate and reloads first, so a final status published by a concurrent refresh is not overwritten
+    ///     with the embed captured at click time.
+    /// </summary>
+    public Task RespondToInteractionInert(
+        ComponentInteractionCreatedEventArgs args, DiscordClient client, DB db, string? applicationId)
+    {
+        return WithApplicationWidgetGateAsync(async () =>
+        {
+            GuildMember source = await db.Find<GuildMember>().OneAsync(ID) ?? this;
+            DiscordWebhookBuilder response = new();
+
+            // A rejoin may have attached a different application; never publish its data on the clicked panel.
+            if (applicationId is not null && source.Application?.ID == applicationId &&
+                source.Application.MessageId == args.Message.Id)
+            {
+                response.AddEmbed(source.GetStatusWidget(client));
+            }
+            else
+            {
+                foreach (DiscordEmbed embed in args.Message.Embeds)
+                {
+                    response.AddEmbed(embed);
+                }
+            }
+
+            await args.Interaction.EditOriginalResponseAsync(response);
         });
     }
 

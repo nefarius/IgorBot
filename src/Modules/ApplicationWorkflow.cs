@@ -103,8 +103,7 @@ internal partial class ApplicationWorkflow(
                         }
                         catch (NotFoundException)
                         {
-                            await args.Interaction.EditOriginalResponseAsync(
-                                new DiscordWebhookBuilder().WithContent("Member not found in Guild!"));
+                            await ReportMissingEntryAsync(args, "Member not found in Guild!", sender, dbMember);
                             break;
                         }
 
@@ -287,9 +286,27 @@ internal partial class ApplicationWorkflow(
     ///     Keeps the panel embed and drops every button, then reports the lookup failure ephemerally.
     ///     A content-only edit would replace the embed, which is what made a stale click look like the panel vanished.
     /// </summary>
-    private async Task ReportMissingEntryAsync(ComponentInteractionCreatedEventArgs args, string error)
+    private async Task ReportMissingEntryAsync(ComponentInteractionCreatedEventArgs args, string error,
+        DiscordClient? client = null, GuildMember? member = null)
     {
-        await args.Interaction.EditOriginalResponseAsync(BuildInertWidget(args.Message));
+        if (client is not null && member is not null)
+        {
+            // Persisted state under the widget gate, so a concurrent final-status refresh is preserved.
+            // A failure here must not reach the generic handler, which would restore the click-time buttons.
+            try
+            {
+                await member.RespondToInteractionInert(args, client, db, member.Application?.ID);
+            }
+            catch (Exception ex)
+            {
+                logger.LogError(ex, "Failed to redraw the status panel; falling back to the click-time embed");
+                await args.Interaction.EditOriginalResponseAsync(BuildInertWidget(args.Message));
+            }
+        }
+        else
+        {
+            await args.Interaction.EditOriginalResponseAsync(BuildInertWidget(args.Message));
+        }
 
         // The panel is already inert. A follow-up failure must not reach the outer catch,
         // which would put the original buttons back via BuildRestoredWidget.

@@ -86,17 +86,41 @@ internal sealed partial class GuildMember : IEntity
 
         builder.AddEmbed(statusEmbed);
 
-        if (!HasLeftGuild && ButtonComponents.Any())
+        foreach (IReadOnlyList<DiscordButtonComponent> row in GetStatusWidgetButtonRows(Application, includeApplicationActions))
         {
-            builder.AddActionRowComponent(ButtonComponents);
-        }
-
-        if (includeApplicationActions && Application is not null && Application.ButtonComponents.Any())
-        {
-            builder.AddActionRowComponent(Application.ButtonComponents);
+            builder.AddActionRowComponent(row);
         }
 
         return builder;
+    }
+
+    /// <summary>
+    ///     True while promote and disable-auto-kick still make sense for this member.
+    /// </summary>
+    internal bool CanShowApplicationActions => Status switch
+    {
+        MemberStatus.New or MemberStatus.Onboarding or MemberStatus.QuestionnaireSubmitted => true,
+        MemberStatus.Unknown => !HasLeftGuild && !IsFullMember &&
+                                !(StrangerRoleRemovedAt.HasValue && StrangerRoleRemovedAt.Value >= JoinedAt) &&
+                                !(FullMemberAt.HasValue && FullMemberAt.Value >= JoinedAt),
+        _ => false
+    };
+
+    /// <summary>
+    ///     Button rows for the status panel; the single source for creation, refresh and interaction responses.
+    /// </summary>
+    internal IReadOnlyList<IReadOnlyList<DiscordButtonComponent>> GetStatusWidgetButtonRows(
+        StrangerApplicationEmbed? application, bool includeApplicationActions)
+    {
+        return ModerationWidgetSpec.StatusPanelRows(
+                ID,
+                HasLeftGuild,
+                includeApplicationActions && CanShowApplicationActions,
+                application?.ID,
+                application?.QuestionnaireSubmittedAt.HasValue ?? false,
+                application?.IsAutoKickEnabled ?? false)
+            .Select(row => (IReadOnlyList<DiscordButtonComponent>)row.Select(ToDiscordButton).ToArray())
+            .ToArray();
     }
 
     /// <summary>
@@ -169,9 +193,9 @@ internal sealed partial class GuildMember : IEntity
             statusEmbed.AddField("Banned at", Formatter.Timestamp(BannedAt.Value));
         }
 
-        if (HasLeftGuild && !RemovedByModeration)
+        if (HasLeftGuild && !RemovedByModeration && LeftAt.HasValue)
         {
-            statusEmbed.AddField("Left at", Formatter.Timestamp(LeftAt!.Value));
+            statusEmbed.AddField("Left at", Formatter.Timestamp(LeftAt.Value));
         }
 
         if (HasLeftGuild && RemovedByModeration && LeftAt.HasValue)
