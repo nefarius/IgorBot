@@ -292,7 +292,16 @@ internal partial class ApplicationWorkflow(
         if (client is not null && member is not null)
         {
             // Persisted state under the widget gate, so a concurrent final-status refresh is preserved.
-            await member.RespondToInteractionInert(args, client, db);
+            // A failure here must not reach the generic handler, which would restore the click-time buttons.
+            try
+            {
+                await member.RespondToInteractionInert(args, client, db, member.Application?.ID);
+            }
+            catch (Exception ex)
+            {
+                logger.LogError(ex, "Failed to redraw the status panel; falling back to the click-time embed");
+                await args.Interaction.EditOriginalResponseAsync(BuildInertWidget(args.Message));
+            }
         }
         else
         {

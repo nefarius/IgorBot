@@ -730,13 +730,28 @@ internal sealed partial class GuildMember
     ///     widget gate and reloads first, so a final status published by a concurrent refresh is not overwritten
     ///     with the embed captured at click time.
     /// </summary>
-    public Task RespondToInteractionInert(ComponentInteractionCreatedEventArgs args, DiscordClient client, DB db)
+    public Task RespondToInteractionInert(
+        ComponentInteractionCreatedEventArgs args, DiscordClient client, DB db, string? applicationId)
     {
         return WithApplicationWidgetGateAsync(async () =>
         {
             GuildMember source = await db.Find<GuildMember>().OneAsync(ID) ?? this;
-            await args.Interaction.EditOriginalResponseAsync(
-                new DiscordWebhookBuilder().AddEmbed(source.GetStatusWidget(client)));
+            DiscordWebhookBuilder response = new();
+
+            // A rejoin may have attached a different application; never publish its data on the clicked panel.
+            if (applicationId is not null && source.Application?.ID == applicationId)
+            {
+                response.AddEmbed(source.GetStatusWidget(client));
+            }
+            else
+            {
+                foreach (DiscordEmbed embed in args.Message.Embeds)
+                {
+                    response.AddEmbed(embed);
+                }
+            }
+
+            await args.Interaction.EditOriginalResponseAsync(response);
         });
     }
 

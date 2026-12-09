@@ -193,9 +193,9 @@ internal sealed partial class GuildMember : IEntity
             statusEmbed.AddField("Banned at", Formatter.Timestamp(BannedAt.Value));
         }
 
-        if (HasLeftGuild && !RemovedByModeration)
+        if (HasLeftGuild && !RemovedByModeration && LeftAt.HasValue)
         {
-            statusEmbed.AddField("Left at", Formatter.Timestamp(LeftAt!.Value));
+            statusEmbed.AddField("Left at", Formatter.Timestamp(LeftAt.Value));
         }
 
         if (HasLeftGuild && RemovedByModeration && LeftAt.HasValue)
