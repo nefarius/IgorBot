@@ -739,7 +739,8 @@ internal sealed partial class GuildMember
             DiscordWebhookBuilder response = new();
 
             // A rejoin may have attached a different application; never publish its data on the clicked panel.
-            if (applicationId is not null && source.Application?.ID == applicationId)
+            if (applicationId is not null && source.Application?.ID == applicationId &&
+                source.Application.MessageId == args.Message.Id)
             {
                 response.AddEmbed(source.GetStatusWidget(client));
             }
