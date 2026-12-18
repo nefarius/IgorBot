@@ -1,3 +1,5 @@
+using System.Diagnostics;
+
 using IgorBot.Core;
 using IgorBot.Schema;
 using IgorBot.Util;
@@ -84,21 +86,23 @@ internal sealed class StatusPanelReconciliationService(
         }
 
         logger.LogInformation("Running status panel reconciliation for guild {GuildId}", guildId);
+        Stopwatch clock = Stopwatch.StartNew();
         IReadOnlyDictionary<ulong, LiveMember> roster = await client.GetRosterAsync(guildId, ct);
         HashSet<ulong> handled = [];
-        (int tracked, HashSet<ulong> watch) = await ReconcileTrackedAsync(config, roster, handled, ct);
+        (int tracked, HashSet<ulong> watch) = await ReconcileTrackedAsync(config, roster, handled, clock, ct);
         int history = config.StrangerStatusChannelId == 0
             ? 0
-            : await ReconcileHistoryAsync(config, roster, handled, watch, ct);
+            : await ReconcileHistoryAsync(config, roster, handled, watch, clock, ct);
         logger.LogInformation(
-            "Status panel reconciliation for guild {GuildId} done: tracked={Tracked} historyEdits={History}",
-            guildId, tracked, history);
+            "Status panel reconciliation for guild {GuildId} done: tracked={Tracked} historyEdits={History} elapsed={Elapsed}",
+            guildId, tracked, history, FormatDuration(clock.Elapsed));
     }
 
     private async Task<(int Changes, HashSet<ulong> Watch)> ReconcileTrackedAsync(
         GuildConfig config,
         IReadOnlyDictionary<ulong, LiveMember> roster,
         HashSet<ulong> handled,
+        Stopwatch clock,
         CancellationToken ct)
     {
         List<GuildMember> tracked = await db.Find<GuildMember>()
@@ -117,13 +121,22 @@ internal sealed class StatusPanelReconciliationService(
                 state?.BacklogScanComplete ?? false, state?.BacklogBeforeMessageId, state?.HighWaterMessageId ?? 0), pending);
         }
 
+        logger.LogInformation(
+            "Status panel reconciliation for guild {GuildId} loaded {RosterCount} live members and {TrackedCount} tracked panels",
+            config.GuildId, roster.Count, tracked.Count);
+
         int changes = 0;
+        int processed = 0;
+        int sinceProgress = 0;
+        TimeSpan progressLoggedAt = TimeSpan.Zero;
         HashSet<ulong> watch = [];
         foreach (GuildMember member in tracked)
         {
             ct.ThrowIfCancellationRequested();
+            processed++;
             if (member.Application is null)
             {
+                LogTrackedProgress(config, clock, tracked.Count, processed, changes, ref sinceProgress, ref progressLoggedAt);
                 continue;
             }
 
@@ -162,9 +175,38 @@ internal sealed class StatusPanelReconciliationService(
                 }
                 logger.LogError(ex, "Failed to reconcile tracked status panel for {MemberId}", member.ID);
             }
+
+            LogTrackedProgress(config, clock, tracked.Count, processed, changes, ref sinceProgress, ref progressLoggedAt);
         }
 
         return (changes, watch);
+    }
+
+    private void LogTrackedProgress(
+        GuildConfig config,
+        Stopwatch clock,
+        int total,
+        int processed,
+        int changes,
+        ref int sinceProgress,
+        ref TimeSpan progressLoggedAt)
+    {
+        sinceProgress++;
+        if (total <= 1 ||
+            (sinceProgress < 10 && clock.Elapsed - progressLoggedAt < TimeSpan.FromSeconds(30)))
+        {
+            return;
+        }
+
+        sinceProgress = 0;
+        progressLoggedAt = clock.Elapsed;
+        int remaining = total - processed;
+        TimeSpan eta = processed == 0
+            ? TimeSpan.Zero
+            : TimeSpan.FromSeconds(clock.Elapsed.TotalSeconds / processed * remaining);
+        logger.LogInformation(
+            "Status panel reconciliation progress for guild {GuildId}: {Processed}/{Total} changed={Changed} elapsed={Elapsed} eta={Eta}",
+            config.GuildId, processed, total, changes, FormatDuration(clock.Elapsed), FormatDuration(eta));
     }
 
     private async Task<TrackedPass> ReconcileOneTrackedAsync(
@@ -195,20 +237,9 @@ internal sealed class StatusPanelReconciliationService(
                 return new TrackedPass(true, false, false);
             }
 
-            // A missing panel is not confirmation that a kick or ban finished. Keep the application
-            // until Discord shows the member is gone, so a failed removal can still roll back.
-            if (StatusPanelReconciliationPolicy.IsUnconfirmedRemoval(member.Status))
-            {
-                LiveMember presence = await client.ProbeMemberAsync(config.GuildId, member.MemberId, ct);
-                if (presence.Membership != LiveMembership.NotInGuild)
-                {
-                    logger.LogInformation(
-                        "Status panel {MessageId} for {MemberId} is missing during {Status}; keeping the application",
-                        application.MessageId, member.ID, member.Status);
-                    return new TrackedPass(true, false, true);
-                }
-            }
-
+            // The refresh under the widget gate is the membership check. The edit itself does not
+            // talk to Discord, so a second probe after it cannot observe a newer role change.
+            MemberStatus? missingRefreshStatus = null;
             TrackedWidgetReconcileResult detached = await member.ReconcileTrackedWidgetAsync(
                 db,
                 application.MessageId,
@@ -227,7 +258,9 @@ internal sealed class StatusPanelReconciliationService(
 
                     // A missing message is not proof the promotion finished. Re-read roles under the
                     // gate and keep the application while Discord still contradicts the stored status.
-                    LiveMember probed = await client.ProbeMemberAsync(config.GuildId, fresh.MemberId, ct);
+                    // Ban status does not decide whether a missing panel can be detached.
+                    LiveMember probed = await client.ProbeMemberAsync(
+                        config.GuildId, fresh.MemberId, ct, checkBan: false);
                     if (MemberRemovalFlight.IsInFlight(fresh.ID))
                     {
                         return null;
@@ -242,9 +275,12 @@ internal sealed class StatusPanelReconciliationService(
                         return null;
                     }
 
+                    missingRefreshStatus = fresh.Status;
                     return new TrackedWidgetReconciliation(null, null, null, false, false, true);
                 },
-                current => RolesStillAllowDetachAsync(config, current, null, ct));
+                current => missingRefreshStatus is MemberStatus status && current.Status == status
+                    ? Task.FromResult(true)
+                    : RolesStillAllowDetachAsync(config, current, null, ct));
             if (detached == TrackedWidgetReconcileResult.Deferred)
             {
                 logger.LogInformation(
@@ -266,7 +302,11 @@ internal sealed class StatusPanelReconciliationService(
             };
         }
 
-        LiveMember live = await ResolveLiveAsync(config.GuildId, member.MemberId, roster, ct);
+        // The roster decides whether this panel is worth opening. Refresh probes under the widget
+        // gate before any write, so an absence here does not need its own member or ban lookup.
+        LiveMember live = roster.TryGetValue(member.MemberId, out LiveMember rosterMember)
+            ? rosterMember
+            : LiveMember.NotInGuild();
         PanelReconciliationDecision decision = StatusPanelReconciliationPolicy.DecideTracked(
             member, fetch.Panel, live, config.StrangerRoleId, config.MemberRoleId);
         if (decision.Disposition == PanelDisposition.Retry)
@@ -288,6 +328,8 @@ internal sealed class StatusPanelReconciliationService(
         // The roster decision only decides that this panel needs work. The write re-reads roles under the
         // widget gate, so a role removed before the commit cannot disable auto-kick.
         PanelReconciliationDecision committed = decision;
+        MemberStatus? refreshedStatus = null;
+        LiveMembership? probedMembership = null;
         TrackedWidgetReconcileResult result = await member.ReconcileTrackedWidgetAsync(
             db,
             application.MessageId,
@@ -301,7 +343,9 @@ internal sealed class StatusPanelReconciliationService(
             (current, include) => client.EditTrackedAsync(current, include, ct),
             async fresh =>
             {
-                LiveMember probed = await client.ProbeMemberAsync(config.GuildId, fresh.MemberId, ct);
+                // A ban only changes the departure recorded for someone the database still considers present.
+                LiveMember probed = await client.ProbeMemberAsync(
+                    config.GuildId, fresh.MemberId, ct, checkBan: fresh.IsInGuild);
                 if (MemberRemovalFlight.IsInFlight(fresh.ID))
                 {
                     return null;
@@ -309,6 +353,14 @@ internal sealed class StatusPanelReconciliationService(
 
                 PanelReconciliationDecision again = StatusPanelReconciliationPolicy.DecideTracked(
                     fresh, fetch.Panel, probed, config.StrangerRoleId, config.MemberRoleId);
+                if (again.Disposition == PanelDisposition.Retry)
+                {
+                    logger.LogInformation(
+                        "Deferring status panel {MessageId} for {MemberId}: live membership is unknown",
+                        application.MessageId, fresh.ID);
+                    return null;
+                }
+
                 if (again.Disposition == PanelDisposition.ReplaceButtons)
                 {
                     // Preserve the embed for stale stays and interrupted moderator removals.
@@ -325,18 +377,21 @@ internal sealed class StatusPanelReconciliationService(
                     }
 
                     committed = again;
+                    refreshedStatus = fresh.Status;
+                    probedMembership = probed.Membership;
                     return new TrackedWidgetReconciliation(null, null, null, false, false, false);
                 }
 
                 bool againRedraw = again.Disposition == PanelDisposition.RedrawTracked;
-                bool againWork = again.Disposition != PanelDisposition.Retry &&
-                                 (againRedraw || again.Detach || again.TransitionTo is not null || again.DisableAutoKick);
+                bool againWork = againRedraw || again.Detach || again.TransitionTo is not null || again.DisableAutoKick;
                 if (!againWork)
                 {
                     return null;
                 }
 
                 committed = again;
+                refreshedStatus = fresh.Status;
+                probedMembership = probed.Membership;
                 return new TrackedWidgetReconciliation(
                     again.TransitionTo,
                     again.TransitionFrom,
@@ -345,7 +400,12 @@ internal sealed class StatusPanelReconciliationService(
                     againRedraw,
                     again.Detach);
             },
-            current => RolesStillAllowDetachAsync(config, current, fetch.Panel.CreatedAt, ct));
+            current => current.HasLeftGuild &&
+                       refreshedStatus is MemberStatus status &&
+                       current.Status == status &&
+                       probedMembership == LiveMembership.NotInGuild
+                ? Task.FromResult(true)
+                : RolesStillAllowDetachAsync(config, current, fetch.Panel.CreatedAt, ct));
         if (result == TrackedWidgetReconcileResult.Applied)
         {
             logger.LogInformation(
@@ -372,6 +432,7 @@ internal sealed class StatusPanelReconciliationService(
         IReadOnlyDictionary<ulong, LiveMember> roster,
         HashSet<ulong> handled,
         HashSet<ulong> watchSeed,
+        Stopwatch clock,
         CancellationToken ct)
     {
         string stateId = $"{config.GuildId}-{config.StrangerStatusChannelId}";
@@ -383,17 +444,23 @@ internal sealed class StatusPanelReconciliationService(
         HashSet<ulong> watch = new(state?.WatchMessageIds ?? []);
         watch.ExceptWith(handled);
         watch.UnionWith(watchSeed);
+        logger.LogInformation(
+            "Status panel history scan for guild {GuildId}: watched={Watched} backlogComplete={BacklogComplete} backlogBefore={BacklogBefore} highWater={HighWater}",
+            config.GuildId, watch.Count, cursor.BacklogComplete, cursor.BacklogBeforeMessageId, cursor.HighWaterMessageId);
+        HistoryProgress progress = new(clock);
         int edits = await RevisitWatchedAsync(config, roster, handled, watch, ct);
         state = await SaveCursorAsync(state, config, cursor, watch);
         if (!cursor.BacklogComplete)
         {
-            (cursor, state, int backlogEdits) = await WalkBacklogAsync(config, roster, handled, watch, state, cursor, ct);
+            (cursor, state, int backlogEdits) = await WalkBacklogAsync(
+                config, roster, handled, watch, state, cursor, progress, ct);
             edits += backlogEdits;
         }
 
         if (cursor.BacklogComplete)
         {
-            int forwardEdits = await WalkForwardAsync(config, roster, handled, watch, state, cursor, ct);
+            int forwardEdits = await WalkForwardAsync(
+                config, roster, handled, watch, state, cursor, progress, ct);
             edits += forwardEdits;
         }
 
@@ -465,6 +532,7 @@ internal sealed class StatusPanelReconciliationService(
         HashSet<ulong> watch,
         StatusPanelReconciliationState? state,
         PanelScanCursor cursor,
+        HistoryProgress progress,
         CancellationToken ct)
     {
         int edits = 0;
@@ -496,6 +564,7 @@ internal sealed class StatusPanelReconciliationService(
                 cursor, batch.Messages.Select(message => message.MessageId).ToArray(), PageSize, retry: false);
             cursor = step.Cursor;
             state = await SaveCursorAsync(state, config, cursor, watch);
+            LogHistoryProgress(config, "backlog", page + 1, edits, progress);
             if (step.Halt)
             {
                 break;
@@ -512,6 +581,7 @@ internal sealed class StatusPanelReconciliationService(
         HashSet<ulong> watch,
         StatusPanelReconciliationState? state,
         PanelScanCursor cursor,
+        HistoryProgress progress,
         CancellationToken ct)
     {
         int edits = 0;
@@ -542,6 +612,7 @@ internal sealed class StatusPanelReconciliationService(
                 cursor, ordered.Select(message => message.MessageId).ToArray(), PageSize, retryFromMessageId: null);
             cursor = step.Cursor;
             await SaveCursorAsync(state, config, cursor, watch);
+            LogHistoryProgress(config, "forward", page + 1, edits, progress);
             if (step.Halt || step.PageComplete)
             {
                 break;
@@ -595,9 +666,10 @@ internal sealed class StatusPanelReconciliationService(
                 return HistoryOutcome.Retry;
             }
 
-            LiveMember live = member is null
+            LiveMember live = member is null ||
+                              !StatusPanelReconciliationPolicy.NeedsLiveMembershipForDetached(member, message)
                 ? LiveMember.NotInGuild()
-                : await ResolveLiveAsync(config.GuildId, member.MemberId, roster, ct);
+                : await ResolveLiveAsync(config.GuildId, member.MemberId, roster, ct, checkBan: false);
             PanelReconciliationDecision decision =
                 StatusPanelReconciliationPolicy.DecideDetached(member, message, live);
             if (decision.Disposition == PanelDisposition.Retry)
@@ -678,7 +750,7 @@ internal sealed class StatusPanelReconciliationService(
     private async Task<bool> RolesStillAllowDetachAsync(
         GuildConfig config, GuildMember member, DateTimeOffset? panelCreatedAt, CancellationToken ct)
     {
-        LiveMember live = await client.ProbeMemberAsync(config.GuildId, member.MemberId, ct);
+        LiveMember live = await client.ProbeMemberAsync(config.GuildId, member.MemberId, ct, checkBan: false);
         if (live.Membership == LiveMembership.Unknown)
         {
             return false;
@@ -705,14 +777,52 @@ internal sealed class StatusPanelReconciliationService(
         ulong guildId,
         ulong memberId,
         IReadOnlyDictionary<ulong, LiveMember> roster,
-        CancellationToken ct)
+        CancellationToken ct,
+        bool checkBan = false)
     {
         if (roster.TryGetValue(memberId, out LiveMember live))
         {
             return live;
         }
 
-        return await client.ConfirmAbsentMemberAsync(guildId, memberId, ct);
+        return await client.ConfirmAbsentMemberAsync(guildId, memberId, ct, checkBan);
+    }
+
+    private void LogHistoryProgress(GuildConfig config, string phase, int pages, int edits, HistoryProgress progress)
+    {
+        if (!progress.Due())
+        {
+            return;
+        }
+
+        logger.LogInformation(
+            "Status panel history progress for guild {GuildId}: phase={Phase} pages={Pages} edits={Edits} elapsed={Elapsed}",
+            config.GuildId, phase, pages, edits, FormatDuration(progress.Clock.Elapsed));
+    }
+
+    private static string FormatDuration(TimeSpan value) =>
+        (value < TimeSpan.Zero ? TimeSpan.Zero : value).ToString(@"h\:mm\:ss");
+
+    private sealed class HistoryProgress(Stopwatch clock)
+    {
+        public Stopwatch Clock { get; } = clock;
+
+        private int _pagesSinceLog;
+
+        private TimeSpan _loggedAt;
+
+        public bool Due()
+        {
+            _pagesSinceLog++;
+            if (_pagesSinceLog < 5 && Clock.Elapsed - _loggedAt < TimeSpan.FromSeconds(30))
+            {
+                return false;
+            }
+
+            _pagesSinceLog = 0;
+            _loggedAt = Clock.Elapsed;
+            return true;
+        }
     }
 
     private async Task<StatusPanelReconciliationState> SaveCursorAsync(

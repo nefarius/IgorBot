@@ -312,13 +312,17 @@ public sealed class GuildMemberStatusMigrationDbTests : IAsyncLifetime
         // Act: inject a hook that fires after Find (document is already in the candidate list)
         // but before the updateOne — this is the exact window the write-side predicate guards.
         // The hook simulates a concurrent TransitionToAsync that wins the race.
-        await GuildMemberStatusMigration.RunAsync(_db, beforeUpdateHook: async () =>
+        GuildMemberStatusMigrationResult result = await GuildMemberStatusMigration.RunAsync(_db, beforeUpdateHook: async () =>
         {
             await _db.Update<GuildMember>()
                 .MatchID(m.ID)
                 .Modify(x => x.Status, MemberStatus.FullMember)
                 .ExecuteAsync();
         });
+        result.Found.Should().Be(1);
+        result.Migrated.Should().Be(0);
+        result.SkippedInvalid.Should().Be(0);
+        result.SkippedConcurrent.Should().Be(1);
 
         // Assert: the write-side predicate sees Status != Unknown and makes the updateOne a
         // no-op; the concurrent winner's status and empty history are preserved.
@@ -355,11 +359,40 @@ public sealed class GuildMemberStatusMigrationDbTests : IAsyncLifetime
         string healthyId = await InsertLegacyRaw(leftAt: DateTime.UtcNow.AddHours(-2));
 
         // Act — must not throw
-        await GuildMemberStatusMigration.RunAsync(_db);
+        GuildMemberStatusMigrationResult result = await GuildMemberStatusMigration.RunAsync(_db);
+        result.Found.Should().Be(2);
+        result.Migrated.Should().Be(1);
+        result.SkippedInvalid.Should().Be(1);
+        result.SkippedConcurrent.Should().Be(0);
 
         // Assert: the healthy document was migrated; the corrupted one was skipped.
         GuildMember? healthy = await _db.Find<GuildMember>().OneAsync(healthyId);
         healthy!.Status.Should().Be(MemberStatus.LeftVoluntarily,
             because: "healthy legacy doc must still be migrated despite the corrupted peer");
+    }
+
+    [Fact]
+    public async Task RunAsync_OnlyNullIdDocument_ReportsSkippedAndMigratesNothing()
+    {
+        IMongoCollection<GuildMember> typedColl = _db.Collection<GuildMember>();
+        IMongoCollection<BsonDocument> rawColl =
+            typedColl.Database.GetCollection<BsonDocument>(typedColl.CollectionNamespace.CollectionName);
+        await rawColl.InsertOneAsync(new BsonDocument
+        {
+            ["_id"] = BsonNull.Value,
+            ["MemberId"] = new BsonInt64(99),
+            ["GuildId"] = new BsonInt64(1),
+            ["JoinedAt"] = new BsonDateTime(DateTime.UtcNow.AddDays(-1)),
+            ["LeftAt"] = new BsonDateTime(DateTime.UtcNow.AddHours(-1)),
+            ["Member"] = "corrupted#0000",
+            ["Mention"] = "<@!99>"
+        });
+
+        GuildMemberStatusMigrationResult result = await GuildMemberStatusMigration.RunAsync(_db);
+
+        result.Found.Should().Be(1);
+        result.Migrated.Should().Be(0);
+        result.SkippedInvalid.Should().Be(1);
+        result.SkippedConcurrent.Should().Be(0);
     }
 }

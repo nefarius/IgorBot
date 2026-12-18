@@ -1,10 +1,18 @@
 using IgorBot.Schema;
 
+using MongoDB.Driver;
 using MongoDB.Entities;
 
 using Serilog;
 
 namespace IgorBot.Services;
+
+/// <summary>How many legacy member documents a migration pass found, wrote, or left alone.</summary>
+internal readonly record struct GuildMemberStatusMigrationResult(
+    int Found,
+    int Migrated,
+    int SkippedInvalid,
+    int SkippedConcurrent);
 
 /// <summary>
 ///     One-time, idempotent migration that stamps a canonical <see cref="MemberStatus" /> and a
@@ -21,7 +29,8 @@ internal static class GuildMemberStatusMigration
     ///     When <c>true</c>, log what would be done but do NOT write to the database.
     ///     Safe to run repeatedly for verification.
     /// </param>
-    public static async Task RunAsync(DB db, bool dryRun = false, Func<Task>? beforeUpdateHook = null)
+    public static async Task<GuildMemberStatusMigrationResult> RunAsync(
+        DB db, bool dryRun = false, Func<Task>? beforeUpdateHook = null)
     {
         Log.Information("GuildMemberStatusMigration starting (dryRun={DryRun})", dryRun);
 
@@ -33,14 +42,16 @@ internal static class GuildMemberStatusMigration
         if (unmigratedMembers.Count == 0)
         {
             Log.Information("GuildMemberStatusMigration: no documents to migrate");
-            return;
+            return new GuildMemberStatusMigrationResult(0, 0, 0, 0);
         }
 
         Log.Information("GuildMemberStatusMigration: found {Count} un-migrated documents", unmigratedMembers.Count);
 
         Dictionary<MemberStatus, int> histogram = new();
 
-        int skippedCount = 0;
+        int skippedInvalid = 0;
+        int migratedCount = 0;
+        int skippedConcurrent = 0;
 
         foreach (GuildMember member in unmigratedMembers)
         {
@@ -52,7 +63,7 @@ internal static class GuildMemberStatusMigration
                 Log.Warning(
                     "GuildMemberStatusMigration: skipping document with null/empty ID (GuildId={GuildId}, MemberId={MemberId})",
                     member.GuildId, member.MemberId);
-                skippedCount++;
+                skippedInvalid++;
                 continue;
             }
 
@@ -107,25 +118,44 @@ internal static class GuildMemberStatusMigration
                 await beforeUpdateHook();
             }
 
-            await update.ExecuteAsync();
+            UpdateResult result = await update.ExecuteAsync();
+            if (result.ModifiedCount > 0)
+            {
+                migratedCount++;
+            }
+            else
+            {
+                skippedConcurrent++;
+            }
         }
 
-        if (skippedCount > 0)
+        if (skippedInvalid > 0)
         {
-            Log.Warning("GuildMemberStatusMigration: skipped {Count} documents with null/empty ID", skippedCount);
+            Log.Warning("GuildMemberStatusMigration: skipped {Count} documents with null/empty ID", skippedInvalid);
         }
 
         // Always log the histogram regardless of dry-run
-        string histogramText = string.Join(", ",
-            histogram.Select(kv => $"{kv.Key}={kv.Value}"));
+        string histogramText = histogram.Count == 0
+            ? "(none)"
+            : string.Join(", ", histogram.Select(kv => $"{kv.Key}={kv.Value}"));
         Log.Information("GuildMemberStatusMigration {Mode}histogram: {Histogram}",
             dryRun ? "[DRY RUN] " : string.Empty,
             histogramText);
 
-        if (!dryRun)
+        int found = unmigratedMembers.Count;
+        if (dryRun)
         {
-            Log.Information("GuildMemberStatusMigration complete: migrated {Count} documents", unmigratedMembers.Count);
+            int wouldMigrate = found - skippedInvalid;
+            Log.Information(
+                "GuildMemberStatusMigration [DRY RUN] complete: would migrate {Count} of {Found} documents (skipped {SkippedInvalid} invalid)",
+                wouldMigrate, found, skippedInvalid);
+            return new GuildMemberStatusMigrationResult(found, 0, skippedInvalid, 0);
         }
+
+        Log.Information(
+            "GuildMemberStatusMigration complete: migrated {MigratedCount} of {FoundCount} documents (skipped {SkippedInvalid} invalid, {SkippedConcurrent} already migrated)",
+            migratedCount, found, skippedInvalid, skippedConcurrent);
+        return new GuildMemberStatusMigrationResult(found, migratedCount, skippedInvalid, skippedConcurrent);
     }
 
     /// <summary>
