@@ -46,17 +46,17 @@ internal partial class ApplicationWorkflow
             return;
         }
 
-        GuildMember member = memberOrNull;
-
+        GuildMember captured = memberOrNull;
         DateTimeOffset departedJoin = e.Member.JoinedAt;
-        DateTime observedStay = member.JoinedAt;
+        DateTime observedStay = captured.JoinedAt;
         ObservableBackgroundWork.Run(async cancellationToken =>
         {
-            member = (await db.Find<GuildMember>().OneAsync(entityId)) ?? member;
+            GuildMember member = (await db.Find<GuildMember>().OneAsync(entityId)) ?? captured;
             if (member.JoinedAt != observedStay || !MemberDeparturePolicy.TargetsCurrentStay(member, departedJoin))
             {
                 logger.LogInformation(
                     "{Member} departure belongs to an earlier stay; leaving the current stay untouched", e.Member);
+                await CleanupPreviousChannelAsync(member);
                 return;
             }
 
@@ -78,6 +78,7 @@ internal partial class ApplicationWorkflow
                     logger.LogInformation(
                         "{Member} rejoined while the departure was waiting; leaving the current stay untouched",
                         e.Member);
+                    await CleanupPreviousChannelAsync(member);
                     return;
                 }
             }
@@ -128,11 +129,20 @@ internal partial class ApplicationWorkflow
                 await member.StampLeftAtAsync(db);
             }
 
-            // Remove newbie channel (only strangers in onboarding have one)
-            NewbieChannel? newbieChannel = member.Channel;
+            await CleanupChannelAsync(member);
 
-            if (newbieChannel is not null)
+            Task CleanupPreviousChannelAsync(GuildMember current) =>
+                MemberDeparturePolicy.CanCleanPreviousChannel(captured, current, departedJoin)
+                    ? CleanupChannelAsync(captured)
+                    : Task.CompletedTask;
+
+            async Task CleanupChannelAsync(GuildMember owner)
             {
+                if (owner.Channel is not { } newbieChannel)
+                {
+                    return;
+                }
+
                 try
                 {
                     DiscordChannel? discordChannel = e.Guild.FindChannel(newbieChannel.ChannelId);
@@ -169,12 +179,12 @@ internal partial class ApplicationWorkflow
                     }
 
                     // The Discord channel is gone (deleted, missing or never cached): drop the DB reference.
-                    await member.DeleteChannel(db);
+                    await owner.DeleteChannel(db);
                 }
                 catch (Exception ex)
                 {
-                    // Keep the DB reference so a later run can retry; never abort the widget cleanup below.
-                    logger.LogError(ex, "Failed to remove temporary channel for {Member}", e.Member);
+                    logger.LogError(ex, "Failed to remove temporary channel {ChannelId} for {Member}",
+                        newbieChannel.ChannelId, e.Member);
                 }
             }
 

@@ -33,6 +33,12 @@ internal static class MemberDeparturePolicy
         return stored.ToUnixTimeMilliseconds() <= departed.ToUnixTimeMilliseconds();
     }
 
+    // A rejoin clears the old pointer. Never follow the new stay's pointer for deferred cleanup.
+    public static bool CanCleanPreviousChannel(GuildMember captured, GuildMember current, DateTimeOffset departedJoin) =>
+        captured.JoinedAt < current.JoinedAt &&
+        captured.Channel is { } channel && channel.ChannelId != current.Channel?.ChannelId &&
+        TargetsCurrentStay(captured, departedJoin);
+
     public static string ReasonFor(VoluntaryLeavePath path) =>
         path switch
         {
