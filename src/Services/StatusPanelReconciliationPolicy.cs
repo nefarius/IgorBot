@@ -438,16 +438,28 @@ internal static class StatusPanelReconciliationPolicy
                 continue;
             }
 
+            // A retry of a removal that was recorded and never sent must be clickable. The busy
+            // mirror disables every control before that record is written, so the channel message
+            // can still be showing the disabled copy.
+            bool enabled = onlyAction is not null || !button.Disabled;
             if (route.Action == GuildMember.StrangerCommandKick)
             {
                 kept.Add(new ModerationButton(
-                    ModerationButtonStyle.Secondary, button.CustomId, button.Label, !button.Disabled));
+                    ModerationButtonStyle.Secondary, button.CustomId, button.Label, enabled));
             }
             else if (route.Action == GuildMember.StrangerCommandBan)
             {
                 kept.Add(new ModerationButton(
-                    ModerationButtonStyle.Danger, button.CustomId, button.Label, !button.Disabled));
+                    ModerationButtonStyle.Danger, button.CustomId, button.Label, enabled));
             }
+        }
+
+        if (onlyAction is null && kept.Count > 0 && kept.All(button => !button.Enabled))
+        {
+            // Every member control is disabled only while a click is in flight. The status was
+            // never recorded, so put the original actions back. A panel that still has one
+            // enabled control keeps the disabled one as it was.
+            kept = kept.ConvertAll(button => button with { Enabled = true });
         }
 
         return kept.Count == 0 ? [] : [kept];

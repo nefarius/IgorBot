@@ -310,12 +310,14 @@ public sealed class StatusPanelReconciliationPolicyTests
     {
         GuildMember member = Member(MemberStatus.KickedByModerator);
         StatusPanelView panel = Panel(member.ID, nameof(MemberStatus.KickedByModerator),
-            Button(member.ID, GuildMember.StrangerCommandKick, "Kick"),
-            Button(member.ID, GuildMember.StrangerCommandBan, "Ban"));
+            Button(member.ID, GuildMember.StrangerCommandKick, "Kick", disabled: true),
+            Button(member.ID, GuildMember.StrangerCommandBan, "Ban", disabled: true));
 
         PanelReconciliationDecision present =
             StatusPanelReconciliationPolicy.DecideDetached(member, panel, LiveMember.InGuild());
-        present.Buttons.SelectMany(row => row).Select(button => button.Label).Should().Equal("Kick");
+        present.Buttons.Should().ContainSingle().Which.Should().ContainSingle();
+        present.Buttons[0][0].Label.Should().Be("Kick");
+        present.Buttons[0][0].Enabled.Should().BeTrue();
 
         StatusPanelReconciliationPolicy.DecideDetached(member, panel, LiveMember.NotInGuild())
             .Buttons.Should().BeEmpty();
@@ -397,6 +399,15 @@ public sealed class StatusPanelReconciliationPolicyTests
         decision.Buttons.Should().ContainSingle();
         decision.Buttons[0].Select(button => button.Label).Should().Equal("Kick", "Ban");
         decision.Buttons[0].Single(button => button.Label == "Kick").Enabled.Should().BeFalse();
+
+        StatusPanelView busy = new(2, true, DateTimeOffset.UtcNow, member.ID, nameof(MemberStatus.FullMember),
+        [[
+            Button(member.ID, GuildMember.StrangerCommandKick, "Kick", disabled: true),
+            Button(member.ID, GuildMember.StrangerCommandBan, "Ban", disabled: true)
+        ]]);
+        PanelReconciliationDecision restored =
+            StatusPanelReconciliationPolicy.DecideDetached(member, busy, LiveMember.InGuild(MemberRole));
+        restored.Buttons.Should().ContainSingle().Which.Should().OnlyContain(button => button.Enabled);
         decision.Buttons[0].Single(button => button.Label == "Ban").Enabled.Should().BeTrue();
 
         StatusPanelView clean = new(2, true, DateTimeOffset.UtcNow, member.ID, nameof(MemberStatus.FullMember),
