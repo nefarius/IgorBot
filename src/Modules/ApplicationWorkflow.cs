@@ -56,9 +56,36 @@ internal partial class ApplicationWorkflow(
 
         logger.LogDebug("Got {Collection} - {Id} with action {Action}", route.Category, route.DatabaseId, route.Action);
 
-        await args.Interaction.CreateResponseAsync(
-            DiscordInteractionResponseType.UpdateMessage,
-            BuildBusyMirror(args.Message));
+        // Claim the removal before the panel is disabled. Reconciliation reads that disabled
+        // panel and would otherwise turn the button back on after this handler has moved on.
+        bool removal = route.Category == "strangers" &&
+                       route.Action is GuildMember.StrangerCommandKick or GuildMember.StrangerCommandBan;
+        if (removal)
+        {
+            MemberRemovalFlight.Enter(route.DatabaseId);
+        }
+
+        try
+        {
+            await args.Interaction.CreateResponseAsync(
+                DiscordInteractionResponseType.UpdateMessage,
+                BuildBusyMirror(args.Message));
+        }
+        catch
+        {
+            if (removal)
+            {
+                MemberRemovalFlight.Exit(route.DatabaseId);
+            }
+
+            throw;
+        }
+
+        if (removal && lifetime.ApplicationStopping.IsCancellationRequested)
+        {
+            MemberRemovalFlight.Exit(route.DatabaseId);
+            return;
+        }
 
         ObservableBackgroundWork.Run(async cancellationToken =>
         {
@@ -89,18 +116,30 @@ internal partial class ApplicationWorkflow(
 
                         StrangerApplicationEmbed? application = dbMember.Application;
 
-                        // Kick and ban on a detached panel name the member document. They stay usable for a
-                        // full member, someone whose stranger role was removed, or a removal that was
-                        // recorded and never sent. A linked application uses the normal path. A rejoin
-                        // clears the application and returns the member to New, and those old buttons
-                        // must not apply.
+                        // Kick and ban name the member document, so they still resolve after a rejoin
+                        // attaches a new application. A panel posted before this stay must not remove it.
                         DateTime admittedJoinedAt = dbMember.JoinedAt;
+                        bool panelPredatesStay =
+                            route.Action is (GuildMember.StrangerCommandKick or GuildMember.StrangerCommandBan) &&
+                            StatusPanelReconciliationPolicy.PanelPredatesCurrentMembership(
+                                args.Message.Timestamp, admittedJoinedAt);
+                        if (panelPredatesStay)
+                        {
+                            logger.LogWarning(
+                                "Kick or ban ignored: panel {MessageId} predates the current stay of {MemberId}",
+                                args.Message.Id, dbMember.ID);
+                            await ReportMissingEntryAsync(
+                                args, "This panel belongs to an earlier stay and was not applied.", sender, dbMember);
+                            break;
+                        }
+
+                        // Kick and ban on a detached panel stay usable for a full member, someone whose
+                        // stranger role was removed, or a removal that was recorded and never sent.
                         bool retainedMemberAction = StatusPanelReconciliationPolicy.IsRetainedMemberAction(
                             application is not null,
                             route.Action,
                             dbMember.Status,
-                            StatusPanelReconciliationPolicy.PanelPredatesCurrentMembership(
-                                args.Message.Timestamp, admittedJoinedAt));
+                            panelPredatesJoin: false);
                         if (application is null && !retainedMemberAction)
                         {
                             logger.LogError("DB Entry with {Id} not found", route.DatabaseId);
@@ -175,6 +214,13 @@ internal partial class ApplicationWorkflow(
                 catch (Exception editEx)
                 {
                     logger.LogError(editEx, "Failed to restore widget after interaction error");
+                }
+            }
+            finally
+            {
+                if (removal)
+                {
+                    MemberRemovalFlight.Exit(route.DatabaseId);
                 }
             }
         }, lifetime.ApplicationStopping, logger, "component interaction");

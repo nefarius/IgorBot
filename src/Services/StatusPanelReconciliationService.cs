@@ -554,6 +554,16 @@ internal sealed class StatusPanelReconciliationService(
                 return HistoryOutcome.Done;
             }
 
+            if (member is not null && MemberRemovalFlight.IsInFlight(member.ID))
+            {
+                // The decision was made before the click claimed the member. Do not publish it now.
+                watch.Add(message.MessageId);
+                logger.LogInformation(
+                    "Deferring historical status panel {MessageId}: removal for {MemberId} started before the edit",
+                    message.MessageId, member.ID);
+                return HistoryOutcome.Retry;
+            }
+
             PanelEditResult edited = await client.EditPreservingEmbedsAsync(
                 config.GuildId, config.StrangerStatusChannelId, message.MessageId, decision.Buttons, ct);
             if (edited == PanelEditResult.Unavailable)
