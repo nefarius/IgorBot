@@ -1,0 +1,446 @@
+using FluentAssertions;
+
+using IgorBot.Core;
+using IgorBot.Schema;
+using IgorBot.Services;
+
+using Microsoft.Extensions.Logging.Abstractions;
+
+using MongoDB.Entities;
+
+namespace IgorBot.Tests.Integration;
+
+[Xunit.Collection("Mongo")]
+public sealed class StatusPanelReconciliationTests(MongoFixture mongo) : IAsyncLifetime
+{
+    private const ulong GuildId = 10;
+    private const ulong ChannelId = 7;
+    private const ulong StrangerRole = 8;
+    private const ulong MemberRole = 9;
+
+    private DB _db = null!;
+
+    public async Task InitializeAsync() => _db = await mongo.CreateDatabaseAsync(Guid.NewGuid().ToString("N"));
+
+    public Task DisposeAsync() => Task.CompletedTask;
+
+    [Fact]
+    public async Task TrackedKickedPanel_ClearsPromoteAndDetaches()
+    {
+        GuildMember member = await SeedAsync(MemberStatus.KickedByModerator, messageId: 100, submitted: true);
+        FakePanels panels = new()
+        {
+            Messages =
+            [
+                View(100, member.ID, nameof(MemberStatus.KickedByModerator),
+                    Button(ApplicationId(100), StrangerApplicationEmbed.StrangerCommandPromote, "Promote"))
+            ]
+        };
+
+        await Service(panels).ReconcileGuildAsync(GuildId);
+
+        panels.TrackedEdits.Should().ContainSingle()
+            .Which.IncludeApplicationActions.Should().BeFalse();
+        panels.PreservedEdits.Should().BeEmpty();
+        GuildMember loaded = (await _db.Find<GuildMember>().OneAsync(member.ID))!;
+        loaded.Application.Should().BeNull();
+        loaded.Status.Should().Be(MemberStatus.KickedByModerator);
+        (await _db.Find<StrangerApplicationEmbed>().OneAsync(ApplicationId(100))).Should().BeNull();
+    }
+
+    [Fact]
+    public async Task MemberMissingWhileOnboarding_IsRecordedAsLeftOrBanned()
+    {
+        GuildMember left = await SeedAsync(MemberStatus.Onboarding, messageId: 201, submitted: false);
+        GuildMember banned = await SeedAsync(MemberStatus.QuestionnaireSubmitted, messageId: 202, submitted: true, memberId: 21);
+        FakePanels panels = new()
+        {
+            Messages =
+            [
+                View(201, left.ID, nameof(MemberStatus.Onboarding),
+                    Button(left.ID, GuildMember.StrangerCommandKick, "Kick")),
+                View(202, banned.ID, nameof(MemberStatus.QuestionnaireSubmitted),
+                    Button(ApplicationId(202), StrangerApplicationEmbed.StrangerCommandPromote, "Promote"))
+            ]
+        };
+        panels.Absent[banned.MemberId] = LiveMember.NotInGuild(banned: true);
+
+        await Service(panels).ReconcileGuildAsync(GuildId);
+
+        GuildMember leftLoaded = (await _db.Find<GuildMember>().OneAsync(left.ID))!;
+        leftLoaded.Status.Should().Be(MemberStatus.LeftVoluntarily);
+        leftLoaded.StatusReason.Should().Be(StatusPanelReconciliationPolicy.LeftWhileOfflineReason);
+        leftLoaded.Application.Should().BeNull();
+
+        GuildMember bannedLoaded = (await _db.Find<GuildMember>().OneAsync(banned.ID))!;
+        bannedLoaded.Status.Should().Be(MemberStatus.BannedExternally);
+        bannedLoaded.StatusReason.Should().Be(StatusPanelReconciliationPolicy.BannedWhileOfflineReason);
+        bannedLoaded.Application.Should().BeNull();
+        panels.TrackedEdits.Should().OnlyContain(edit => edit.IncludeApplicationActions == false);
+    }
+
+    [Fact]
+    public async Task LiveRoles_PromoteOrRemoveStrangerAndDisablePartialAutoKick()
+    {
+        GuildMember promoted = await SeedAsync(MemberStatus.Onboarding, messageId: 301, submitted: false, memberId: 31);
+        GuildMember removed = await SeedAsync(MemberStatus.Onboarding, messageId: 302, submitted: false, memberId: 32);
+        GuildMember partial = await SeedAsync(MemberStatus.QuestionnaireSubmitted, messageId: 303, submitted: true, memberId: 33);
+        FakePanels panels = new()
+        {
+            Roster =
+            {
+                [promoted.MemberId] = LiveMember.InGuild(MemberRole),
+                [removed.MemberId] = LiveMember.InGuild(),
+                [partial.MemberId] = LiveMember.InGuild(StrangerRole, MemberRole)
+            },
+            Messages =
+            [
+                View(301, promoted.ID, nameof(MemberStatus.Onboarding),
+                    Button(promoted.ID, GuildMember.StrangerCommandKick, "Kick")),
+                View(302, removed.ID, nameof(MemberStatus.Onboarding),
+                    Button(removed.ID, GuildMember.StrangerCommandKick, "Kick")),
+                View(303, partial.ID, nameof(MemberStatus.QuestionnaireSubmitted),
+                    Button(partial.ID, GuildMember.StrangerCommandKick, "Kick"),
+                    Button(ApplicationId(303), StrangerApplicationEmbed.StrangerCommandPromote, "Promote"),
+                    Button(ApplicationId(303), StrangerApplicationEmbed.StrangerCommandDisableAutoKick, "Disable auto-kick"))
+            ]
+        };
+
+        await Service(panels).ReconcileGuildAsync(GuildId);
+
+        (await _db.Find<GuildMember>().OneAsync(promoted.ID))!.Status.Should().Be(MemberStatus.FullMember);
+        (await _db.Find<GuildMember>().OneAsync(promoted.ID))!.Application.Should().BeNull();
+        (await _db.Find<GuildMember>().OneAsync(removed.ID))!.Status.Should().Be(MemberStatus.StrangerRoleRemoved);
+        GuildMember partialLoaded = (await _db.Find<GuildMember>().OneAsync(partial.ID))!;
+        partialLoaded.Status.Should().Be(MemberStatus.QuestionnaireSubmitted);
+        partialLoaded.Application.Should().NotBeNull();
+        partialLoaded.Application!.IsAutoKickEnabled.Should().BeFalse();
+        panels.TrackedEdits.Should().Contain(edit => edit.MemberId == partial.ID && edit.IncludeApplicationActions);
+    }
+
+    [Fact]
+    public async Task UnknownMembership_LeavesTheActivePanelForTheNextRun()
+    {
+        GuildMember member = await SeedAsync(MemberStatus.Onboarding, messageId: 401, submitted: false);
+        FakePanels panels = new()
+        {
+            UnknownMembers = [member.MemberId],
+            Messages =
+            [
+                View(401, member.ID, nameof(MemberStatus.Onboarding),
+                    Button(member.ID, GuildMember.StrangerCommandKick, "Kick"))
+            ]
+        };
+
+        await Service(panels).ReconcileGuildAsync(GuildId);
+
+        GuildMember loaded = (await _db.Find<GuildMember>().OneAsync(member.ID))!;
+        loaded.Status.Should().Be(MemberStatus.Onboarding);
+        loaded.Application.Should().NotBeNull();
+        panels.TrackedEdits.Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task HistoryBackfill_StripsDetachedPanelsAndLaterRunsOnlyMoveForward()
+    {
+        GuildMember kicked = await SeedAsync(MemberStatus.KickedByModerator, messageId: null, submitted: false, memberId: 51);
+        GuildMember full = await SeedAsync(MemberStatus.FullMember, messageId: null, submitted: false, memberId: 52);
+        await _db.Update<GuildMember>().MatchID(full.ID).Modify(member => member.JoinedAt, DateTime.UtcNow.AddDays(-1)).ExecuteAsync();
+        FakePanels panels = new()
+        {
+            Roster = { [full.MemberId] = LiveMember.InGuild(MemberRole) },
+            Messages =
+            [
+                View(10, kicked.ID, nameof(MemberStatus.KickedByModerator),
+                    Button("old-app", StrangerApplicationEmbed.StrangerCommandPromote, "Promote")),
+                View(20, full.ID, nameof(MemberStatus.FullMember),
+                    Button(full.ID, GuildMember.StrangerCommandKick, "Kick", disabled: true),
+                    Button(full.ID, GuildMember.StrangerCommandBan, "Ban"),
+                    Button("old-app", StrangerApplicationEmbed.StrangerCommandPromote, "Promote"))
+            ]
+        };
+        StatusPanelReconciliationService service = Service(panels, pageSize: 10, maxPages: 5);
+
+        await service.ReconcileGuildAsync(GuildId);
+
+        panels.PreservedEdits.Should().Contain(edit => edit.MessageId == 10 && edit.ButtonCount == 0);
+        panels.PreservedEdits.Should().Contain(edit => edit.MessageId == 20 && edit.ButtonCount == 2);
+        StatusPanelReconciliationState state =
+            (await _db.Find<StatusPanelReconciliationState>().OneAsync($"{GuildId}-{ChannelId}"))!;
+        state.BacklogScanComplete.Should().BeTrue();
+        state.HighWaterMessageId.Should().Be(20);
+        int latest = panels.LatestCalls;
+        int after = panels.AfterCalls;
+
+        panels.Messages.Add(View(30, kicked.ID, nameof(MemberStatus.KickedByModerator),
+            Button("old-app", StrangerApplicationEmbed.StrangerCommandPromote, "Promote")));
+        await service.ReconcileGuildAsync(GuildId);
+
+        panels.LatestCalls.Should().Be(latest);
+        panels.BeforeCalls.Should().Be(0);
+        panels.AfterCalls.Should().BeGreaterThan(after);
+        panels.PreservedEdits.Should().Contain(edit => edit.MessageId == 30 && edit.ButtonCount == 0);
+    }
+
+    [Fact]
+    public async Task HistoryBackfill_ResumesAfterAShortRunAndATransientEditFailure()
+    {
+        FakePanels panels = new()
+        {
+            Messages =
+            [
+                View(10, "missing", nameof(MemberStatus.Onboarding),
+                    Button("missing", GuildMember.StrangerCommandKick, "Kick")),
+                View(20, "missing", nameof(MemberStatus.Onboarding),
+                    Button("missing", GuildMember.StrangerCommandKick, "Kick")),
+                View(30, "missing", nameof(MemberStatus.Onboarding),
+                    Button("missing", GuildMember.StrangerCommandKick, "Kick")),
+                View(40, "missing", nameof(MemberStatus.Onboarding),
+                    Button("missing", GuildMember.StrangerCommandKick, "Kick"))
+            ]
+        };
+        StatusPanelReconciliationService service = Service(panels, pageSize: 2, maxPages: 1);
+
+        await service.ReconcileGuildAsync(GuildId);
+
+        panels.LatestCalls.Should().Be(1);
+        panels.BeforeCalls.Should().Be(0);
+        StatusPanelReconciliationState paused =
+            (await _db.Find<StatusPanelReconciliationState>().OneAsync($"{GuildId}-{ChannelId}"))!;
+        paused.BacklogScanComplete.Should().BeFalse();
+        paused.HighWaterMessageId.Should().Be(40);
+        paused.BacklogBeforeMessageId.Should().Be(30);
+
+        await service.ReconcileGuildAsync(GuildId);
+
+        panels.LatestCalls.Should().Be(1);
+        panels.BeforeCalls.Should().BeGreaterThan(0);
+    }
+
+    [Fact]
+    public async Task HistoryBackfill_RetriesTheSamePageAfterATransientEditFailure()
+    {
+        FakePanels panels = new()
+        {
+            FailPreserveMessageId = 15,
+            PreserveFailures = 1,
+            Messages =
+            [
+                View(15, "missing", nameof(MemberStatus.Onboarding),
+                    Button("missing", StrangerApplicationEmbed.StrangerCommandPromote, "Promote"))
+            ]
+        };
+        StatusPanelReconciliationService service = Service(panels, pageSize: 10, maxPages: 5);
+
+        await service.ReconcileGuildAsync(GuildId);
+
+        (await _db.Find<StatusPanelReconciliationState>().OneAsync($"{GuildId}-{ChannelId}"))!
+            .BacklogScanComplete.Should().BeFalse();
+        panels.PreservedEdits.Should().BeEmpty();
+
+        await service.ReconcileGuildAsync(GuildId);
+
+        panels.PreservedEdits.Should().ContainSingle().Which.MessageId.Should().Be(15);
+        (await _db.Find<StatusPanelReconciliationState>().OneAsync($"{GuildId}-{ChannelId}"))!
+            .BacklogScanComplete.Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task DeleteApplicationWidget_DoesNotDetachANewerRejoinWidget()
+    {
+        (GuildMember created, _) = await GuildMember.EnsureExistsAsync(
+            _db, GuildId, 70, "user", "<@70>", MemberStatus.Onboarding, "setup");
+        StrangerApplicationEmbed oldWidget = await AttachAsync(created.ID, 70);
+        GuildMember stale = (await _db.Find<GuildMember>().OneAsync(created.ID))!;
+        StrangerApplicationEmbed newer = await AttachAsync(created.ID, 71);
+
+        await stale.DeleteApplicationWidget(_db, null!);
+
+        (await _db.Find<GuildMember>().OneAsync(created.ID))!.Application!.ID.Should().Be(newer.ID);
+        (await _db.Find<StrangerApplicationEmbed>().OneAsync(oldWidget.ID)).Should().NotBeNull();
+    }
+
+    private StatusPanelReconciliationService Service(FakePanels panels, int pageSize = 100, int maxPages = 5) =>
+        new(
+            _db,
+            new ConfigService(),
+            panels,
+            new Ready(),
+            NullLogger<StatusPanelReconciliationService>.Instance)
+        {
+            PageSize = pageSize,
+            MaxPagesPerRun = maxPages
+        };
+
+    private async Task<GuildMember> SeedAsync(
+        MemberStatus status, ulong? messageId, bool submitted, ulong memberId = 20)
+    {
+        (GuildMember member, _) = await GuildMember.EnsureExistsAsync(
+            _db, GuildId, memberId, "user", $"<@{memberId}>", MemberStatus.New, "setup");
+        if (status != MemberStatus.New)
+        {
+            await member.TransitionToAsync(_db, status, "setup");
+        }
+
+        if (messageId is ulong id)
+        {
+            await AttachAsync(member.ID, id, submitted);
+        }
+
+        return (await _db.Find<GuildMember>().OneAsync(member.ID))!;
+    }
+
+    private async Task<StrangerApplicationEmbed> AttachAsync(string memberId, ulong messageId, bool submitted = true)
+    {
+        StrangerApplicationEmbed application = new()
+        {
+            GuildId = GuildId,
+            ChannelId = ChannelId,
+            MessageId = messageId,
+            IsAutoKickEnabled = true,
+            QuestionnaireSubmittedAt = submitted ? DateTime.UtcNow : null
+        };
+        await _db.SaveAsync(application);
+        await _db.Update<GuildMember>().MatchID(memberId).Modify(member => member.Application, application).ExecuteAsync();
+        return application;
+    }
+
+    private static string ApplicationId(ulong messageId) => $"{GuildId}-{ChannelId}-{messageId}";
+
+    private static StatusPanelButtonView Button(string id, string action, string label, bool disabled = false) =>
+        new($"strangers|{id}|{action}", label, disabled);
+
+    private static StatusPanelView View(ulong messageId, string memberId, string status, params StatusPanelButtonView[] buttons) =>
+        new(messageId, true, DateTimeOffset.UtcNow, memberId, status, [buttons]);
+
+    private sealed class ConfigService : IGuildConfigService
+    {
+        public Task<GuildConfig?> GetAsync(ulong guildId, CancellationToken ct = default) =>
+            Task.FromResult<GuildConfig?>(guildId == GuildId ? Config() : null);
+
+        public Task<IReadOnlyList<GuildConfig>> GetAllAsync(CancellationToken ct = default) =>
+            Task.FromResult<IReadOnlyList<GuildConfig>>([Config()]);
+
+        public Task SaveAsync(GuildConfig config, CancellationToken ct = default) => Task.CompletedTask;
+
+        private static GuildConfig Config() => new()
+        {
+            GuildId = GuildId,
+            StrangerRoleId = StrangerRole,
+            MemberRoleId = MemberRole,
+            StrangerStatusChannelId = ChannelId
+        };
+    }
+
+    private sealed class Ready : IDiscordReadinessService
+    {
+        public void MarkGuildAvailable(ulong guildId)
+        {
+        }
+
+        public bool IsGuildReady(ulong guildId) => true;
+
+        public void Reset()
+        {
+        }
+    }
+
+    private sealed class FakePanels : IStatusPanelReconciliationClient
+    {
+        public bool Available { get; set; } = true;
+
+        public Dictionary<ulong, LiveMember> Roster { get; } = new();
+
+        public Dictionary<ulong, LiveMember> Absent { get; } = new();
+
+        public HashSet<ulong> UnknownMembers { get; set; } = [];
+
+        public List<StatusPanelView> Messages { get; set; } = [];
+
+        public List<TrackedEdit> TrackedEdits { get; } = [];
+
+        public List<PreservedEdit> PreservedEdits { get; } = [];
+
+        public int LatestCalls { get; private set; }
+
+        public int BeforeCalls { get; private set; }
+
+        public int AfterCalls { get; private set; }
+
+        public ulong? FailPreserveMessageId { get; set; }
+
+        public int PreserveFailures { get; set; }
+
+        public bool IsGuildAvailable(ulong guildId) => Available;
+
+        public Task<IReadOnlyDictionary<ulong, LiveMember>> GetRosterAsync(ulong guildId, CancellationToken ct) =>
+            Task.FromResult<IReadOnlyDictionary<ulong, LiveMember>>(Roster);
+
+        public Task<LiveMember> ConfirmAbsentMemberAsync(ulong guildId, ulong memberId, CancellationToken ct)
+        {
+            if (UnknownMembers.Contains(memberId))
+            {
+                return Task.FromResult(LiveMember.Unknown);
+            }
+
+            return Task.FromResult(Absent.TryGetValue(memberId, out LiveMember live) ? live : LiveMember.NotInGuild());
+        }
+
+        public Task<PanelFetch> GetPanelAsync(ulong guildId, ulong channelId, ulong messageId, CancellationToken ct)
+        {
+            StatusPanelView? panel = Messages.FirstOrDefault(message => message.MessageId == messageId);
+            return Task.FromResult(panel is null ? PanelFetch.Missing : PanelFetch.Found(panel));
+        }
+
+        public Task<PanelPage> GetLatestPanelsAsync(ulong guildId, ulong channelId, int limit, CancellationToken ct)
+        {
+            LatestCalls++;
+            return Task.FromResult(Page(Messages.OrderByDescending(message => message.MessageId).Take(limit)));
+        }
+
+        public Task<PanelPage> GetPanelsBeforeAsync(
+            ulong guildId, ulong channelId, ulong beforeId, int limit, CancellationToken ct)
+        {
+            BeforeCalls++;
+            return Task.FromResult(Page(
+                Messages.Where(message => message.MessageId < beforeId).OrderByDescending(message => message.MessageId).Take(limit)));
+        }
+
+        public Task<PanelPage> GetPanelsAfterAsync(
+            ulong guildId, ulong channelId, ulong afterId, int limit, CancellationToken ct)
+        {
+            AfterCalls++;
+            return Task.FromResult(Page(
+                Messages.Where(message => message.MessageId > afterId).OrderBy(message => message.MessageId).Take(limit)));
+        }
+
+        public Task<bool> EditTrackedAsync(GuildMember member, bool includeApplicationActions, CancellationToken ct)
+        {
+            TrackedEdits.Add(new TrackedEdit(member.ID, member.Status, includeApplicationActions));
+            return Task.FromResult(true);
+        }
+
+        public Task<bool> EditPreservingEmbedsAsync(
+            ulong guildId,
+            ulong channelId,
+            ulong messageId,
+            IReadOnlyList<IReadOnlyList<ModerationButton>> buttons,
+            CancellationToken ct)
+        {
+            if (FailPreserveMessageId == messageId && PreserveFailures > 0)
+            {
+                PreserveFailures--;
+                throw new InvalidOperationException("transient discord failure");
+            }
+
+            PreservedEdits.Add(new PreservedEdit(messageId, buttons.Sum(row => row.Count)));
+            return Task.FromResult(true);
+        }
+
+        private static PanelPage Page(IEnumerable<StatusPanelView> messages) => PanelPage.Ok(messages.ToArray());
+    }
+
+    private readonly record struct TrackedEdit(string MemberId, MemberStatus Status, bool IncludeApplicationActions);
+
+    private readonly record struct PreservedEdit(ulong MessageId, int ButtonCount);
+}

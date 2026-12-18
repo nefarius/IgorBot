@@ -12,6 +12,7 @@ internal sealed class IgorCoreModule(
     IDiscordReadinessService readiness,
     ILurkerReconciliationService reconciliation,
     IPendingApplicantScreeningService screening,
+    IStatusPanelReconciliationService statusPanels,
     IHostApplicationLifetime lifetime)
     : IEventHandler<GuildDownloadCompletedEventArgs>, IEventHandler<GuildAvailableEventArgs>
 {
@@ -50,6 +51,13 @@ internal sealed class IgorCoreModule(
             lifetime.ApplicationStopping,
             logger,
             "lurker-reconciliation",
+            cancelInFlightOnStop: true);
+
+        ObservableBackgroundWork.Run(
+            ct => statusPanels.ReconcileGuildAsync(guildId, ct),
+            lifetime.ApplicationStopping,
+            logger,
+            "status-panel-reconciliation",
             cancelInFlightOnStop: true);
     }
 }

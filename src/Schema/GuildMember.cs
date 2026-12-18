@@ -151,7 +151,8 @@ internal sealed partial class GuildMember : IEntity
         statusEmbed.AddField("Member", Mention);
         statusEmbed.AddField("Database ID", ID);
         statusEmbed.AddField("Status", Status.ToString(), true);
-        if (Application?.Decision is { } decision)
+        // After the widget is detached the screening result lives on the member. A rejoin clears it.
+        if ((Application?.Decision ?? LastOnboardingDecision) is { } decision)
         {
             statusEmbed.AddField("Screening", decision.ToScreeningText());
         }

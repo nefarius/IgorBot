@@ -22,6 +22,8 @@ internal static class EntityIdGenerators
             new CompositeIdGenerator<StrangerApplicationEmbed>(embed => embed.GenerateNewID()));
         DB.RegisterIdGenerator<HoneypotReconciliationState>(
             new CompositeIdGenerator<HoneypotReconciliationState>(state => state.GenerateNewID()));
+        DB.RegisterIdGenerator<StatusPanelReconciliationState>(
+            new CompositeIdGenerator<StatusPanelReconciliationState>(state => state.GenerateNewID()));
     }
 
     private sealed class CompositeIdGenerator<T>(Func<T, string> generate) : IIdGenerator

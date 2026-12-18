@@ -677,33 +677,39 @@ internal sealed partial class GuildMember
     }
 
     /// <summary>
+    ///     Builds the status message for this member's current application.
+    /// </summary>
+    internal DiscordMessageBuilder BuildApplicationWidgetMessage(DiscordClient client, bool includeApplicationActions)
+    {
+        if (Application is null)
+        {
+            throw new InvalidOperationException("Application is null, can't identify status widget.");
+        }
+
+        DiscordMessageBuilder status = new();
+        status.AddEmbed(GetStatusWidget(client));
+        foreach (IReadOnlyList<DiscordButtonComponent> row in GetStatusWidgetButtonRows(Application, includeApplicationActions))
+        {
+            status.AddActionRowComponent(row);
+        }
+
+        return status;
+    }
+
+    /// <summary>
     ///     Writes this instance's widget to Discord. Caller must already hold the member's widget gate.
     /// </summary>
     private async Task EditApplicationWidgetMessageAsync(DiscordClient client, bool isDeleted)
     {
         if (Application is null)
         {
-            throw new ArgumentNullException(nameof(Application), "Application is null, can't identify status widget.");
+            throw new InvalidOperationException("Application is null, can't identify status widget.");
         }
 
-        DiscordEmbedBuilder statusEmbed = GetStatusWidget(client);
-
-        DiscordMessageBuilder status = new();
-
-        status.AddEmbed(statusEmbed);
-
-        foreach (IReadOnlyList<DiscordButtonComponent> row in GetStatusWidgetButtonRows(Application, !isDeleted))
-        {
-            status.AddActionRowComponent(row);
-        }
-
+        DiscordMessageBuilder status = BuildApplicationWidgetMessage(client, !isDeleted);
         DiscordGuild guild = client.Guilds[GuildId];
-
-        DiscordChannel channel = guild.FindChannel(Application.ChannelId)
-                                 ?? throw new InvalidOperationException(
-                                     $"Application channel {Application.ChannelId} is not in the guild cache.");
+        DiscordChannel channel = guild.FindChannel(Application.ChannelId) ?? await guild.GetChannelAsync(Application.ChannelId);
         DiscordMessage statusMessage = await channel.GetMessageAsync(Application.MessageId);
-
         await statusMessage.ModifyAsync(status);
     }
 
@@ -758,24 +764,33 @@ internal sealed partial class GuildMember
 
     /// <summary>
     ///     Updates the application widget with the last status and removes the application association with this member from
-    ///     the DB.
+    ///     the DB. Reloads under the widget gate so a stale snapshot cannot overwrite a newer panel or detach a rejoin's
+    ///     application.
     /// </summary>
     public Task DeleteApplicationWidget(DB db, DiscordClient client)
     {
-        return WithApplicationWidgetGateAsync(() => DeleteApplicationWidgetCore(db, client));
-    }
-
-    private async Task DeleteApplicationWidgetCore(DB db, DiscordClient client)
-    {
         if (Application is null)
         {
+            return Task.CompletedTask;
+        }
+
+        string capturedApplicationId = Application.ID;
+        return WithApplicationWidgetGateAsync(() => DeleteApplicationWidgetCore(db, client, capturedApplicationId));
+    }
+
+    private async Task DeleteApplicationWidgetCore(DB db, DiscordClient client, string capturedApplicationId)
+    {
+        GuildMember? source = await db.Find<GuildMember>().OneAsync(ID);
+        if (source is not { Application: { } application } || application.ID != capturedApplicationId)
+        {
+            // A rejoin attached a different widget. Leave that panel and its database link alone.
             return;
         }
 
         try
         {
             // Already inside the member gate. The public refresh takes that gate itself and would deadlock.
-            await EditApplicationWidgetMessageAsync(client, isDeleted: true);
+            await source.EditApplicationWidgetMessageAsync(client, isDeleted: true);
         }
         catch (NotFoundException)
         {
@@ -783,10 +798,97 @@ internal sealed partial class GuildMember
             Log.Warning("Application widget message for {MemberId} no longer exists", ID);
         }
 
-        StrangerApplicationEmbed application = Application;
-        await ClearApplicationReferenceAsync(db, application);
+        await source.ClearApplicationReferenceAsync(db, application);
         await db.DeleteAsync(application);
-        Application = null;
+        source.Application = null;
+        if (Application?.ID == application.ID)
+        {
+            Application = null;
+        }
+    }
+
+    /// <summary>
+    ///     Reloads this member under the widget gate and applies a startup reconciliation to the application message
+    ///     <paramref name="messageId"/>. A concurrent rejoin that attached a different widget is left untouched.
+    ///     <paramref name="edit"/> returns <see langword="false"/> when the Discord message is already gone.
+    /// </summary>
+    internal async Task<TrackedWidgetReconcileResult> ReconcileTrackedWidgetAsync(
+        DB db,
+        ulong messageId,
+        TrackedWidgetReconciliation instruction,
+        Func<GuildMember, bool, Task<bool>> edit)
+    {
+        TrackedWidgetReconcileResult result = TrackedWidgetReconcileResult.Superseded;
+        await WithApplicationWidgetGateAsync(async () =>
+        {
+            GuildMember? source = await db.Find<GuildMember>().OneAsync(ID);
+            if (source?.Application is null || source.Application.MessageId != messageId)
+            {
+                return;
+            }
+
+            TrackedWidgetReconciliation step = instruction;
+            if (step.TransitionTo is MemberStatus next && source.Status != next)
+            {
+                MemberStatus before = source.Status;
+                if (!await source.TryTransitionAsync(db, next, step.TransitionFrom, step.TransitionReason))
+                {
+                    GuildMember? fresh = await db.Find<GuildMember>().OneAsync(ID);
+                    if (fresh?.Application?.MessageId != messageId)
+                    {
+                        return;
+                    }
+
+                    // A different lifecycle won the race. Leave the panel for the next pass.
+                    if (fresh.Status != before && fresh.Status != next)
+                    {
+                        Log.Warning(
+                            "Status panel reconciliation for {MemberId} skipped: transition to {Status} was rejected",
+                            ID, next);
+                        return;
+                    }
+
+                    source = fresh;
+                    if (source.Status != next)
+                    {
+                        Log.Warning(
+                            "Status panel reconciliation for {MemberId} could not record {Status}; repairing buttons only",
+                            ID, next);
+                        step = step with { TransitionTo = null };
+                    }
+                }
+            }
+
+            if (step.DisableAutoKick && source.Application is not null)
+            {
+                await source.SetAutoKickEnabledAsync(db, false);
+            }
+
+            if (step.Redraw)
+            {
+                bool includeApplicationActions = !step.Detach && source.CanShowApplicationActions && !source.HasLeftGuild;
+                bool present = await edit(source, includeApplicationActions);
+                if (!present)
+                {
+                    step = step with { Detach = true };
+                }
+            }
+
+            if (step.Detach && source.Application is not null)
+            {
+                StrangerApplicationEmbed application = source.Application;
+                await source.ClearApplicationReferenceAsync(db, application);
+                await db.DeleteAsync(application);
+                source.Application = null;
+                if (Application?.ID == application.ID)
+                {
+                    Application = null;
+                }
+            }
+
+            result = TrackedWidgetReconcileResult.Applied;
+        });
+        return result;
     }
 
     private async Task WithApplicationWidgetGateAsync(Func<Task> work)

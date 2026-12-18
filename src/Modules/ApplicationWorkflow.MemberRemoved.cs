@@ -170,9 +170,9 @@ internal partial class ApplicationWorkflow
                     {
                         logger.LogWarning("{Member} left due to moderator action", e.Member);
 
-                        // Refresh the widget so buttons are removed and final state is shown;
-                        // do NOT delete it — mods need to see the panel after the action.
-                        await member.UpdateApplicationWidget(db, sender);
+                        // Keep the Discord panel as the final-status record with no buttons, and drop the
+                        // database link so startup reconciliation does not revisit a finished moderation panel.
+                        await member.DeleteApplicationWidget(db, sender);
                         return;
                     }
 

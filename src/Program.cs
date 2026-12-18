@@ -101,6 +101,8 @@ IHostBuilder builder = Host.CreateDefaultBuilder(args)
         services.AddSingleton<IMemberRoleClient, DiscordMemberRoleClient>();
         services.AddSingleton<IApplicantSubmissionClient, DiscordApplicantSubmissionClient>();
         services.AddSingleton<IPendingApplicantScreeningService, PendingApplicantScreeningService>();
+        services.AddSingleton<IStatusPanelReconciliationClient, DiscordStatusPanelReconciliationClient>();
+        services.AddSingleton<IStatusPanelReconciliationService, StatusPanelReconciliationService>();
 
         IgorDiscordRegistration.AddIgorDiscord(services, config.Discord.Token);
 
@@ -167,4 +169,5 @@ void ConfigureScheduler(IServiceCollection serviceCollection)
     serviceCollection.AddTransient<HoneypotReconciliationInvokable>();
     serviceCollection.AddTransient<LurkerReconciliationInvokable>();
     serviceCollection.AddTransient<PendingApplicantScreeningInvokable>();
+    serviceCollection.AddTransient<StatusPanelReconciliationInvokable>();
 }
