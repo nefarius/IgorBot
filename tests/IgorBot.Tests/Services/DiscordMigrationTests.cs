@@ -147,6 +147,8 @@ public sealed class MemberDeparturePolicyTests
 
         MemberDeparturePolicy.TargetsCurrentStay(member, currentJoin).Should().BeTrue();
         MemberDeparturePolicy.TargetsCurrentStay(member, currentJoin.AddMilliseconds(400)).Should().BeTrue();
+        MemberDeparturePolicy.TargetsCurrentStay(member, currentJoin.AddMilliseconds(-400)).Should().BeTrue();
+        MemberDeparturePolicy.TargetsCurrentStay(member, currentJoin.AddMinutes(30)).Should().BeTrue();
         MemberDeparturePolicy.TargetsCurrentStay(member, currentJoin.AddMinutes(-30)).Should().BeFalse();
         member.DiscordJoinedAt = null;
         MemberDeparturePolicy.TargetsCurrentStay(member, currentJoin.AddMinutes(-30)).Should().BeTrue();
