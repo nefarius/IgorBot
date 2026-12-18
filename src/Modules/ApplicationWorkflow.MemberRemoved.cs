@@ -48,11 +48,12 @@ internal partial class ApplicationWorkflow
 
         GuildMember member = memberOrNull;
 
-        DateTimeOffset? departedJoin = e.Member.JoinedAt;
+        DateTimeOffset departedJoin = e.Member.JoinedAt;
+        DateTime observedStay = member.JoinedAt;
         ObservableBackgroundWork.Run(async cancellationToken =>
         {
             member = (await db.Find<GuildMember>().OneAsync(entityId)) ?? member;
-            if (!MemberDeparturePolicy.TargetsCurrentStay(member, departedJoin))
+            if (member.JoinedAt != observedStay || !MemberDeparturePolicy.TargetsCurrentStay(member, departedJoin))
             {
                 logger.LogInformation(
                     "{Member} departure belongs to an earlier stay; leaving the current stay untouched", e.Member);
@@ -72,7 +73,7 @@ internal partial class ApplicationWorkflow
             {
                 await Task.Delay(MemberDeparturePolicy.ConcurrentTerminalStatusGrace, cancellationToken);
                 member = (await db.Find<GuildMember>().OneAsync(entityId)) ?? member;
-                if (!MemberDeparturePolicy.TargetsCurrentStay(member, departedJoin))
+                if (member.JoinedAt != observedStay || !MemberDeparturePolicy.TargetsCurrentStay(member, departedJoin))
                 {
                     logger.LogInformation(
                         "{Member} rejoined while the departure was waiting; leaving the current stay untouched",
@@ -109,7 +110,8 @@ internal partial class ApplicationWorkflow
                     e.Member, path, member.Status);
 
                 // Conditional: a rejoin or a more specific terminal status written meanwhile must win.
-                if (!await member.TryTransitionAsync(db, MemberStatus.LeftVoluntarily, reason: reason))
+                if (!await member.TryTransitionAsync(db, MemberStatus.LeftVoluntarily, reason: reason,
+                        extraMatch: StayMatch(observedStay)))
                 {
                     logger.LogInformation(
                         "Voluntary-leave transition for {Member} skipped: status changed concurrently", e.Member);

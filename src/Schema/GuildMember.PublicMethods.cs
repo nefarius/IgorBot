@@ -496,11 +496,15 @@ internal sealed partial class GuildMember
     public async Task StampLeftAtAsync(DB db)
     {
         DateTime now = DateTime.UtcNow;
-        await db.Update<GuildMember>()
+        UpdateResult result = await db.Update<GuildMember>()
             .MatchID(ID)
+            .Match(m => m.JoinedAt == JoinedAt)
             .Modify(m => m.LeftAt, (DateTime?)now)
             .ExecuteAsync();
-        LeftAt = now;
+        if (result.MatchedCount > 0)
+        {
+            LeftAt = now;
+        }
     }
 
     /// <summary>
@@ -952,7 +956,20 @@ internal sealed partial class GuildMember
                         next,
                         step.TransitionFrom,
                         step.TransitionReason,
-                        extraMatch: filters => filters.Eq(member => member.Application!.MessageId, messageId)))
+                        extraMatch: filters =>
+                        {
+                            var match = filters.Eq(member => member.Application!.MessageId, messageId);
+                            if (next == MemberStatus.QuestionnaireSubmitted)
+                            {
+                                // A later promotion or a different submission must win over recovery.
+                                match &= filters.Eq(m => m.StatusReason, StatusPanelReconciliationPolicy.PromotedWhileOfflineReason)
+                                         & filters.Eq(m => m.StatusChangedAt, source.StatusChangedAt)
+                                         & filters.Eq(m => m.Application!.QuestionnaireSubmittedAt,
+                                             source.Application!.QuestionnaireSubmittedAt);
+                            }
+
+                            return match;
+                        }))
                 {
                     GuildMember? fresh = await db.Find<GuildMember>().OneAsync(ID);
                     if (fresh?.Application?.MessageId != messageId)

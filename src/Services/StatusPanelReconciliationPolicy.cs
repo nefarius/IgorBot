@@ -275,6 +275,19 @@ internal static class StatusPanelReconciliationPolicy
             detach = false;
             includeApplicationActions = true;
         }
+        else if (inGuild && rolesConfigured && live.HasRole(strangerRoleId) && !live.HasRole(memberRoleId) &&
+                 member.Status == MemberStatus.FullMember && member.Application.QuestionnaireSubmittedAt.HasValue &&
+                 member.StatusReason == PromotedWhileOfflineReason &&
+                 member.StatusHistory.LastOrDefault() is
+                     { From: MemberStatus.QuestionnaireSubmitted, To: MemberStatus.FullMember, Reason: PromotedWhileOfflineReason })
+        {
+            // Undo only our own provisional promotion. A moderator's promotion still needs manual repair.
+            transition = status = MemberStatus.QuestionnaireSubmitted;
+            transitionFrom = [MemberStatus.FullMember];
+            reason = "reconciliation: member role withdrawn before application retirement";
+            detach = false;
+            includeApplicationActions = true;
+        }
         else if (KeepsApplicationUntilRolesSettle(member, live, strangerRoleId, memberRoleId))
         {
             // Status was recorded, then the panel edit failed and the member role was taken away.
@@ -694,8 +707,7 @@ internal static class MemberRemovalFlight
     }
 
     /// <summary>
-    ///     Admits the removal when the gate is free. Returns false when a detach commit already holds it,
-    ///     without waiting, so the click can still be acknowledged inside Discord's deadline.
+    ///     Admits one click per member without waiting on a detach commit.
     /// </summary>
     public static bool TryEnter(string memberId)
     {
@@ -709,8 +721,16 @@ internal static class MemberRemovalFlight
 
             try
             {
-                slot.Count++;
-                return true;
+                lock (Sync)
+                {
+                    if (slot.Count > 0 || slot.Pending > 0)
+                    {
+                        return false;
+                    }
+
+                    slot.Count++;
+                    return true;
+                }
             }
             finally
             {
@@ -727,16 +747,21 @@ internal static class MemberRemovalFlight
     ///     Records the click before the gate is free. Reconciliation and a detach commit both see it,
     ///     and the acknowledgement does not wait.
     /// </summary>
-    public static void Announce(string memberId)
+    public static bool TryAnnounce(string memberId)
     {
         lock (Sync)
         {
-            Slot slot = BorrowLocked(memberId);
-            slot.Pending++;
+            if (Slots.TryGetValue(memberId, out Slot? existing) && (existing.Count > 0 || existing.Pending > 0))
+            {
+                return false;
+            }
+
+            BorrowLocked(memberId).Pending++;
+            return true;
         }
     }
 
-    /// <summary>Drops an <see cref="Announce"/> that never became an admission.</summary>
+    /// <summary>Drops a pending click that never became an admission.</summary>
     public static void Renounce(string memberId)
     {
         lock (Sync)

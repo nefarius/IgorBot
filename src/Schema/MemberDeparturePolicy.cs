@@ -22,13 +22,15 @@ internal static class MemberDeparturePolicy
     /// </summary>
     public static bool TargetsCurrentStay(GuildMember member, DateTimeOffset? departedDiscordJoin)
     {
-        if (departedDiscordJoin is not DateTimeOffset departed || member.DiscordJoinedAt is not DateTime current)
+        if (departedDiscordJoin is not DateTimeOffset departed || departed == default ||
+            member.DiscordJoinedAt is not DateTime current)
         {
             return true;
         }
 
-        DateTime currentUtc = DateTime.SpecifyKind(current, DateTimeKind.Utc);
-        return currentUtc <= departed.UtcDateTime.AddSeconds(1);
+        // BSON stores milliseconds. A wider tolerance can admit a different stay.
+        DateTimeOffset stored = new(DateTime.SpecifyKind(current, DateTimeKind.Utc));
+        return stored.ToUnixTimeMilliseconds() <= departed.ToUnixTimeMilliseconds();
     }
 
     public static string ReasonFor(VoluntaryLeavePath path) =>

@@ -65,7 +65,16 @@ internal partial class ApplicationWorkflow(
         bool announced = false;
         if (removal && !claimed)
         {
-            MemberRemovalFlight.Announce(route.DatabaseId);
+            if (!MemberRemovalFlight.TryAnnounce(route.DatabaseId))
+            {
+                await args.Interaction.CreateResponseAsync(
+                    DiscordInteractionResponseType.ChannelMessageWithSource,
+                    new DiscordInteractionResponseBuilder()
+                        .WithContent("A removal is already in progress for this member.")
+                        .AsEphemeral(true));
+                return;
+            }
+
             announced = true;
         }
 
@@ -189,7 +198,8 @@ internal partial class ApplicationWorkflow(
 
                         try
                         {
-                            member = await args.Guild.GetMemberAsync(dbMember.MemberId);
+                            // A completed kick may still be visible in the gateway cache.
+                            member = await args.Guild.GetMemberAsync(dbMember.MemberId, removal);
                         }
                         catch (NotFoundException)
                         {

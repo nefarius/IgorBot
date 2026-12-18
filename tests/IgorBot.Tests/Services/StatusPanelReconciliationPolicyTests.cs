@@ -461,12 +461,18 @@ public sealed class StatusPanelReconciliationPolicyTests
     public async Task MemberRemovalFlight_AnnouncementStaysInFlightOnceItIsClaimed()
     {
         const string memberId = "flight-announce";
-        MemberRemovalFlight.Announce(memberId);
+        MemberRemovalFlight.TryAnnounce(memberId).Should().BeTrue();
         MemberRemovalFlight.IsInFlight(memberId).Should().BeTrue();
+        MemberRemovalFlight.TryEnter(memberId).Should().BeFalse();
+        MemberRemovalFlight.TryAnnounce(memberId).Should().BeFalse();
         await MemberRemovalFlight.EnterAsync(memberId);
         MemberRemovalFlight.IsInFlight(memberId).Should().BeTrue();
+        MemberRemovalFlight.TryEnter(memberId).Should().BeFalse();
+        MemberRemovalFlight.TryAnnounce(memberId).Should().BeFalse();
         MemberRemovalFlight.Exit(memberId);
         MemberRemovalFlight.IsInFlight(memberId).Should().BeFalse();
+        MemberRemovalFlight.TryEnter(memberId).Should().BeTrue();
+        MemberRemovalFlight.Exit(memberId);
     }
 
     [Fact]
