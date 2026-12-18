@@ -237,9 +237,8 @@ internal sealed class StatusPanelReconciliationService(
                 return new TrackedPass(true, false, false);
             }
 
-            // The refresh under the widget gate is the membership check. The edit itself does not
-            // talk to Discord, so a second probe after it cannot observe a newer role change.
-            MemberStatus? missingRefreshStatus = null;
+            // Refresh decides the panel is eligible to detach. Confirm probes again: a rejoin can
+            // land in Discord before the join handler updates this document.
             TrackedWidgetReconcileResult detached = await member.ReconcileTrackedWidgetAsync(
                 db,
                 application.MessageId,
@@ -275,12 +274,9 @@ internal sealed class StatusPanelReconciliationService(
                         return null;
                     }
 
-                    missingRefreshStatus = fresh.Status;
                     return new TrackedWidgetReconciliation(null, null, null, false, false, true);
                 },
-                current => missingRefreshStatus is MemberStatus status && current.Status == status
-                    ? Task.FromResult(true)
-                    : RolesStillAllowDetachAsync(config, current, null, ct));
+                current => RolesStillAllowDetachAsync(config, current, null, ct));
             if (detached == TrackedWidgetReconcileResult.Deferred)
             {
                 logger.LogInformation(
@@ -328,8 +324,6 @@ internal sealed class StatusPanelReconciliationService(
         // The roster decision only decides that this panel needs work. The write re-reads roles under the
         // widget gate, so a role removed before the commit cannot disable auto-kick.
         PanelReconciliationDecision committed = decision;
-        MemberStatus? refreshedStatus = null;
-        LiveMembership? probedMembership = null;
         TrackedWidgetReconcileResult result = await member.ReconcileTrackedWidgetAsync(
             db,
             application.MessageId,
@@ -377,8 +371,6 @@ internal sealed class StatusPanelReconciliationService(
                     }
 
                     committed = again;
-                    refreshedStatus = fresh.Status;
-                    probedMembership = probed.Membership;
                     return new TrackedWidgetReconciliation(null, null, null, false, false, false);
                 }
 
@@ -390,8 +382,6 @@ internal sealed class StatusPanelReconciliationService(
                 }
 
                 committed = again;
-                refreshedStatus = fresh.Status;
-                probedMembership = probed.Membership;
                 return new TrackedWidgetReconciliation(
                     again.TransitionTo,
                     again.TransitionFrom,
@@ -400,12 +390,7 @@ internal sealed class StatusPanelReconciliationService(
                     againRedraw,
                     again.Detach);
             },
-            current => current.HasLeftGuild &&
-                       refreshedStatus is MemberStatus status &&
-                       current.Status == status &&
-                       probedMembership == LiveMembership.NotInGuild
-                ? Task.FromResult(true)
-                : RolesStillAllowDetachAsync(config, current, fetch.Panel.CreatedAt, ct));
+            current => RolesStillAllowDetachAsync(config, current, fetch.Panel.CreatedAt, ct));
         if (result == TrackedWidgetReconcileResult.Applied)
         {
             logger.LogInformation(

@@ -957,7 +957,7 @@ public sealed class StatusPanelReconciliationTests(MongoFixture mongo) : IAsyncL
     [InlineData(MemberStatus.LeftVoluntarily)]
     [InlineData(MemberStatus.AutoKicked)]
     [InlineData(MemberStatus.KickedByModerator)]
-    public async Task DepartedTrackedPanel_ProbesMembershipOnceAndSkipsTheBanCheck(MemberStatus status)
+    public async Task DepartedTrackedPanel_ProbesAgainBeforeDetachAndSkipsTheBanCheck(MemberStatus status)
     {
         GuildMember member = await SeedAsync(status, messageId: 410, submitted: true, memberId: 41);
         FakePanels panels = new()
@@ -972,9 +972,33 @@ public sealed class StatusPanelReconciliationTests(MongoFixture mongo) : IAsyncL
         await Service(panels).ReconcileGuildAsync(GuildId);
 
         (await _db.Find<GuildMember>().OneAsync(member.ID))!.Application.Should().BeNull();
-        panels.MemberReads.Should().Be(1);
+        panels.MemberReads.Should().Be(2);
         panels.BanChecks.Should().Be(0);
         panels.ConfirmAbsentCalls.Should().Be(0);
+    }
+
+    [Fact]
+    public async Task DepartedTrackedPanel_KeepsTheApplicationWhenTheMemberRejoinsDuringTheEdit()
+    {
+        GuildMember member = await SeedAsync(
+            MemberStatus.LeftVoluntarily, messageId: 411, submitted: true, memberId: 42);
+        FakePanels panels = new()
+        {
+            Messages =
+            [
+                View(411, member.ID, nameof(MemberStatus.LeftVoluntarily),
+                    Button(ApplicationId(411), StrangerApplicationEmbed.StrangerCommandPromote, "Promote"))
+            ]
+        };
+        panels.OnTrackedEdit = () =>
+            panels.Probe[member.MemberId] = LiveMember.InGuild(DateTimeOffset.UtcNow.AddMinutes(1));
+
+        await Service(panels).ReconcileGuildAsync(GuildId);
+
+        GuildMember loaded = (await _db.Find<GuildMember>().OneAsync(member.ID))!;
+        loaded.Status.Should().Be(MemberStatus.LeftVoluntarily);
+        loaded.Application.Should().NotBeNull();
+        panels.BanChecks.Should().Be(0);
     }
 
     [Theory]
