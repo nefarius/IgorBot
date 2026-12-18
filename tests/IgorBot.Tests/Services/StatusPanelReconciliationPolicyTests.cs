@@ -342,6 +342,9 @@ public sealed class StatusPanelReconciliationPolicyTests
         StatusPanelReconciliationPolicy.IsRetainedMemberAction(
             hasApplication: false, GuildMember.StrangerCommandBan, MemberStatus.KickedByModerator, panelPredatesJoin: false)
             .Should().BeFalse();
+        StatusPanelReconciliationPolicy.RetainedPanelInCurrentStatusChannel(7, 7).Should().BeTrue();
+        StatusPanelReconciliationPolicy.RetainedPanelInCurrentStatusChannel(4, 7).Should().BeFalse();
+        StatusPanelReconciliationPolicy.RetainedPanelInCurrentStatusChannel(7, 0).Should().BeFalse();
     }
 
     [Fact]

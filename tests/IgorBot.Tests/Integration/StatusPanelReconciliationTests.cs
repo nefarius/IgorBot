@@ -516,6 +516,58 @@ public sealed class StatusPanelReconciliationTests(MongoFixture mongo) : IAsyncL
     }
 
     [Fact]
+    public async Task TrackedPanel_FreshJoinClearsButtonsWhenTheRosterStillShowsTheOldStay()
+    {
+        GuildMember member = await SeedAsync(
+            MemberStatus.QuestionnaireSubmitted, messageId: 88, submitted: true, memberId: 88);
+        FakePanels panels = new()
+        {
+            Roster = { [member.MemberId] = LiveMember.InGuild(MemberRole) },
+            Probe = { [member.MemberId] = LiveMember.InGuild(DateTimeOffset.UtcNow.AddMinutes(1), MemberRole) },
+            Messages =
+            [
+                View(88, member.ID, nameof(MemberStatus.QuestionnaireSubmitted),
+                    Button(ApplicationId(88), StrangerApplicationEmbed.StrangerCommandPromote, "Promote"))
+            ]
+        };
+
+        await Service(panels).ReconcileGuildAsync(GuildId);
+
+        GuildMember loaded = (await _db.Find<GuildMember>().OneAsync(member.ID))!;
+        loaded.Status.Should().Be(MemberStatus.QuestionnaireSubmitted);
+        loaded.Application.Should().NotBeNull();
+        panels.TrackedEdits.Should().BeEmpty();
+        panels.PreservedEdits.Should().Contain(edit => edit.MessageId == 88 && edit.ButtonCount == 0);
+    }
+
+    [Fact]
+    public async Task MissingPanel_KeepsTheApplicationWhenRemovalIsMarkedBeforeTheGate()
+    {
+        GuildMember member = await SeedAsync(MemberStatus.FullMember, messageId: 89, submitted: true, memberId: 89);
+        FakePanels panels = new()
+        {
+            Roster = { [member.MemberId] = LiveMember.InGuild(MemberRole) },
+            BeforeGetPanel = async messageId =>
+            {
+                if (messageId != 89)
+                {
+                    return;
+                }
+
+                bool marked = await member.TryTransitionAsync(
+                    _db, MemberStatus.KickedByModerator, reason: "click admitted before the gate");
+                marked.Should().BeTrue();
+            }
+        };
+
+        await Service(panels).ReconcileGuildAsync(GuildId);
+
+        GuildMember loaded = (await _db.Find<GuildMember>().OneAsync(member.ID))!;
+        loaded.Status.Should().Be(MemberStatus.KickedByModerator);
+        loaded.Application.Should().NotBeNull();
+    }
+
+    [Fact]
     public async Task TrackedEditFailure_RemembersThePanelAfterTheCursorMovesOn()
     {
         GuildMember member = await SeedAsync(MemberStatus.Onboarding, messageId: 15, submitted: false, memberId: 15);
@@ -758,6 +810,8 @@ public sealed class StatusPanelReconciliationTests(MongoFixture mongo) : IAsyncL
 
         public int PreserveFailures { get; set; }
 
+        public Func<ulong, Task>? BeforeGetPanel { get; set; }
+
         public bool IsGuildAvailable(ulong guildId) => Available;
 
         public Task<IReadOnlyDictionary<ulong, LiveMember>> GetRosterAsync(ulong guildId, CancellationToken ct) =>
@@ -788,10 +842,15 @@ public sealed class StatusPanelReconciliationTests(MongoFixture mongo) : IAsyncL
             return ConfirmAbsentMemberAsync(guildId, memberId, ct);
         }
 
-        public Task<PanelFetch> GetPanelAsync(ulong guildId, ulong channelId, ulong messageId, CancellationToken ct)
+        public async Task<PanelFetch> GetPanelAsync(ulong guildId, ulong channelId, ulong messageId, CancellationToken ct)
         {
+            if (BeforeGetPanel is not null)
+            {
+                await BeforeGetPanel(messageId);
+            }
+
             StatusPanelView? panel = Messages.FirstOrDefault(message => message.MessageId == messageId);
-            return Task.FromResult(panel is null ? PanelFetch.Missing : PanelFetch.Found(panel));
+            return panel is null ? PanelFetch.Missing : PanelFetch.Found(panel);
         }
 
         public Task<PanelPage> GetLatestPanelsAsync(ulong guildId, ulong channelId, int limit, CancellationToken ct)

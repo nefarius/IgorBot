@@ -140,6 +140,22 @@ internal partial class ApplicationWorkflow(
                             route.Action,
                             dbMember.Status,
                             panelPredatesJoin: false);
+                        ulong panelChannelId = args.Channel?.Id ?? args.Message.ChannelId;
+                        if (retainedMemberAction &&
+                            !StatusPanelReconciliationPolicy.RetainedPanelInCurrentStatusChannel(
+                                panelChannelId, guildConfig.StrangerStatusChannelId))
+                        {
+                            logger.LogWarning(
+                                "Kick or ban ignored: panel {MessageId} is outside the current status channel for {MemberId}",
+                                args.Message.Id, dbMember.ID);
+                            await ReportMissingEntryAsync(
+                                args,
+                                "This panel is not in the current status channel and was not applied.",
+                                sender,
+                                dbMember);
+                            break;
+                        }
+
                         if (application is null && !retainedMemberAction)
                         {
                             logger.LogError("DB Entry with {Id} not found", route.DatabaseId);

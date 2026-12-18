@@ -199,10 +199,21 @@ internal sealed class StatusPanelReconciliationService(
                 (_, _) => Task.FromResult(PanelEditResult.Missing),
                 async fresh =>
                 {
+                    // The scan snapshot can be older than a click that already claimed this removal.
+                    // Keep the application until that click finishes or Discord shows the member is gone,
+                    // so a failed kick or ban can still roll its status back.
+                    if (MemberRemovalFlight.IsInFlight(fresh.ID) ||
+                        (fresh.CanShowApplicationActions && !fresh.HasLeftGuild))
+                    {
+                        return null;
+                    }
+
                     // A missing message is not proof the promotion finished. Re-read roles under the
                     // gate and keep the application while Discord still contradicts the stored status.
                     LiveMember probed = await client.ProbeMemberAsync(config.GuildId, fresh.MemberId, ct);
                     if (probed.Membership == LiveMembership.Unknown ||
+                        (StatusPanelReconciliationPolicy.IsUnconfirmedRemoval(fresh.Status) &&
+                         probed.Membership != LiveMembership.NotInGuild) ||
                         StatusPanelReconciliationPolicy.KeepsApplicationUntilRolesSettle(
                             fresh, probed, config.StrangerRoleId, config.MemberRoleId))
                     {
@@ -296,6 +307,21 @@ internal sealed class StatusPanelReconciliationService(
                 LiveMember probed = await client.ProbeMemberAsync(config.GuildId, fresh.MemberId, ct);
                 PanelReconciliationDecision again = StatusPanelReconciliationPolicy.DecideTracked(
                     fresh, fetch.Panel, probed, config.StrangerRoleId, config.MemberRoleId);
+                if (again.Disposition == PanelDisposition.ReplaceButtons)
+                {
+                    // The roster still described the previous stay. Clear the buttons here; the widget
+                    // rebuild would put member actions back and must not delete this application.
+                    PanelEditResult edited = await client.EditPreservingEmbedsAsync(
+                        config.GuildId, application.ChannelId, application.MessageId, again.Buttons, ct);
+                    if (edited != PanelEditResult.Edited)
+                    {
+                        return null;
+                    }
+
+                    committed = again;
+                    return new TrackedWidgetReconciliation(null, null, null, false, false, false);
+                }
+
                 bool againRedraw = again.Disposition == PanelDisposition.RedrawTracked;
                 bool againWork = again.Disposition != PanelDisposition.Retry &&
                                  (againRedraw || again.Detach || again.TransitionTo is not null || again.DisableAutoKick);

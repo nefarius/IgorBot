@@ -571,6 +571,13 @@ internal static class StatusPanelReconciliationPolicy
     }
 
     /// <summary>
+    ///     A retained kick or ban is honored only in the channel configured as the stranger status channel now.
+    ///     Buttons left in a former channel must not still remove the member.
+    /// </summary>
+    internal static bool RetainedPanelInCurrentStatusChannel(ulong messageChannelId, ulong configuredChannelId) =>
+        configuredChannelId != 0 && messageChannelId == configuredChannelId;
+
+    /// <summary>
     ///     A bot embed with no buttons may still be receiving its controls. Remember it until that window closes.
     /// </summary>
     internal static bool MayStillGainButtons(StatusPanelView panel) =>
