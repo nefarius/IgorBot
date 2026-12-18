@@ -159,6 +159,20 @@ internal partial class ApplicationWorkflow(
                             break;
                         }
 
+                        // The database join is unchanged when the bot missed the leave and the rejoin.
+                        // Discord's own join time is what says this panel belongs to the previous stay.
+                        if (route.Action is (GuildMember.StrangerCommandKick or GuildMember.StrangerCommandBan) &&
+                            StatusPanelReconciliationPolicy.PanelPredatesDiscordJoin(
+                                args.Message.Timestamp, member.JoinedAt))
+                        {
+                            logger.LogWarning(
+                                "Kick or ban ignored: panel {MessageId} predates Discord's join for {MemberId}",
+                                args.Message.Id, dbMember.ID);
+                            await ReportMissingEntryAsync(
+                                args, "This panel belongs to an earlier stay and was not applied.", sender, dbMember);
+                            break;
+                        }
+
                         switch (route.Action)
                         {
                             case GuildMember.StrangerCommandKick:

@@ -16,9 +16,16 @@ internal enum LiveMembership
 ///     Discord's view of a member at reconciliation time. <see cref="LiveMembership.Unknown"/> means the lookup failed
 ///     and the panel must be retried rather than rewritten.
 /// </summary>
-internal readonly record struct LiveMember(LiveMembership Membership, bool Banned, IReadOnlyCollection<ulong> RoleIds)
+internal readonly record struct LiveMember(
+    LiveMembership Membership,
+    bool Banned,
+    IReadOnlyCollection<ulong> RoleIds,
+    DateTimeOffset? JoinedAt = null)
 {
     public static LiveMember InGuild(params ulong[] roleIds) => new(LiveMembership.InGuild, false, roleIds);
+
+    public static LiveMember InGuild(DateTimeOffset joinedAt, params ulong[] roleIds) =>
+        new(LiveMembership.InGuild, false, roleIds, joinedAt);
 
     public static LiveMember NotInGuild(bool banned = false) => new(LiveMembership.NotInGuild, banned, []);
 
@@ -322,14 +329,18 @@ internal static class StatusPanelReconciliationPolicy
         if (live.Membership == LiveMembership.InGuild &&
             member is { Application: null } &&
             !PanelPredatesJoin(panel, member) &&
+            !PanelPredatesDiscordJoin(panel.CreatedAt, live.JoinedAt) &&
             UnfinishedRemovalAction(member.Status) is string unfinished)
         {
             return ButtonsOrSkip(panel, KeepMemberActions(panel, member.ID, unfinished));
         }
 
         bool notInGuild = live.Membership == LiveMembership.NotInGuild;
+        // Discord's join time catches a leave and rejoin the bot never recorded. The stored
+        // JoinedAt still describes the old stay, so the panel would otherwise look current.
         bool predatesJoin = member is not null &&
-                            (member.Application is not null || PanelPredatesJoin(panel, member));
+                            (member.Application is not null || PanelPredatesJoin(panel, member) ||
+                             PanelPredatesDiscordJoin(panel.CreatedAt, live.JoinedAt));
         bool activeApplicant = member is { CanShowApplicationActions: true, IsInGuild: true };
         if (member is null || member.HasLeftGuild || notInGuild || predatesJoin || activeApplicant)
         {
@@ -582,6 +593,9 @@ internal static class StatusPanelReconciliationPolicy
     ///     True when the panel was posted before the member's current join. A rejoin reuses the same
     ///     document, so an older panel must not act on the new stay.
     /// </summary>
+    internal static bool PanelPredatesDiscordJoin(DateTimeOffset createdAt, DateTimeOffset? discordJoinedAt) =>
+        discordJoinedAt is DateTimeOffset joined && createdAt < joined;
+
     internal static bool PanelPredatesCurrentMembership(DateTimeOffset createdAt, DateTime joinedAt)
     {
         DateTime joined = DateTime.SpecifyKind(joinedAt, DateTimeKind.Utc);

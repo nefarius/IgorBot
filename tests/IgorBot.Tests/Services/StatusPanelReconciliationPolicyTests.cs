@@ -321,6 +321,17 @@ public sealed class StatusPanelReconciliationPolicyTests
 
         StatusPanelReconciliationPolicy.DecideDetached(member, panel, LiveMember.NotInGuild())
             .Buttons.Should().BeEmpty();
+
+        // Recorded join is an hour ago. This panel is from that stay, but Discord now reports a
+        // newer join the bot never stored. The old kick must not be offered for the new stay.
+        StatusPanelView missedRejoin = panel with { CreatedAt = DateTimeOffset.UtcNow.AddMinutes(-30) };
+        StatusPanelReconciliationPolicy.DecideDetached(
+                member, missedRejoin, LiveMember.InGuild(DateTimeOffset.UtcNow))
+            .Buttons.Should().BeEmpty();
+        StatusPanelReconciliationPolicy.DecideDetached(
+                member, missedRejoin, LiveMember.InGuild(missedRejoin.CreatedAt.AddMinutes(-5)))
+            .Buttons.Should().ContainSingle().Which.Should().ContainSingle()
+            .Which.Enabled.Should().BeTrue();
     }
 
     [Fact]

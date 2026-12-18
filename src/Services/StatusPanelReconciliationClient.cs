@@ -80,7 +80,7 @@ internal sealed class DiscordStatusPanelReconciliationClient(DiscordClient disco
         Dictionary<ulong, LiveMember> roster = new(members.Count);
         foreach (DiscordMember member in members)
         {
-            roster[member.Id] = LiveMember.InGuild(member.Roles.Select(role => role.Id).ToArray());
+            roster[member.Id] = LiveMember.InGuild(member.JoinedAt, member.Roles.Select(role => role.Id).ToArray());
         }
 
         return roster;
@@ -100,7 +100,7 @@ internal sealed class DiscordStatusPanelReconciliationClient(DiscordClient disco
         try
         {
             DiscordMember member = await guild.GetMemberAsync(memberId, true);
-            return LiveMember.InGuild(member.Roles.Select(role => role.Id).ToArray());
+            return LiveMember.InGuild(member.JoinedAt, member.Roles.Select(role => role.Id).ToArray());
         }
         catch (NotFoundException)
         {
