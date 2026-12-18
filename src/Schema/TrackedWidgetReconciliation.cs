@@ -32,5 +32,8 @@ internal enum TrackedWidgetReconcileResult
     Superseded,
 
     /// <summary>Discord could not be updated. The application link stays so the next run can retry.</summary>
-    Unavailable
+    Unavailable,
+
+    /// <summary>The fresh read no longer asks for a write. Nothing was changed.</summary>
+    Deferred
 }

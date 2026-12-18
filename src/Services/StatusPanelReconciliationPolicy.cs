@@ -292,6 +292,14 @@ internal static class StatusPanelReconciliationPolicy
             return Retry();
         }
 
+        // The widget is posted before the application link is stored. A brand-new panel for an applicant
+        // who has no link yet is still being published, so leave its buttons for the next pass.
+        if (member is { CanShowApplicationActions: true, IsInGuild: true, Application: null } &&
+            panel.CreatedAt > DateTimeOffset.UtcNow - UnpublishedPanelGrace)
+        {
+            return Retry();
+        }
+
         bool notInGuild = live.Membership == LiveMembership.NotInGuild;
         bool predatesJoin = member is not null &&
                             (member.Application is not null || PanelPredatesJoin(panel, member));
@@ -440,6 +448,11 @@ internal static class StatusPanelReconciliationPolicy
         DateTime joined = DateTime.SpecifyKind(member.JoinedAt, DateTimeKind.Utc);
         return panel.CreatedAt.UtcDateTime < joined;
     }
+
+    /// <summary>
+    ///     How long a just-posted panel is left alone while its application link is saved.
+    /// </summary>
+    internal static readonly TimeSpan UnpublishedPanelGrace = TimeSpan.FromMinutes(2);
 
     private static bool HasButtons(StatusPanelView panel) => panel.Buttons.Any(row => row.Count > 0);
 

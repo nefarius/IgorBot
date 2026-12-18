@@ -202,27 +202,9 @@ internal sealed class StatusPanelReconciliationService(
             return new TrackedPass(true, false, true);
         }
 
-        // The roster is from the start of the run. Commit the decision only when a fresh read still agrees,
-        // so a role change cannot disable auto-kick or record a promotion that is no longer true.
-        LiveMember probed = await client.ProbeMemberAsync(config.GuildId, member.MemberId, ct);
-        PanelReconciliationDecision fresh = StatusPanelReconciliationPolicy.DecideTracked(
-            member, fetch.Panel, probed, config.StrangerRoleId, config.MemberRoleId);
-        if (fresh.Disposition == PanelDisposition.Retry)
-        {
-            logger.LogInformation(
-                "Deferring status panel {MessageId} for {MemberId}: live membership changed before it was applied",
-                application.MessageId, member.ID);
-            return new TrackedPass(true, false, true);
-        }
-
-        decision = fresh;
-        redraw = decision.Disposition == PanelDisposition.RedrawTracked;
-        work = redraw || decision.Detach || decision.TransitionTo is not null || decision.DisableAutoKick;
-        if (!work)
-        {
-            return new TrackedPass(true, false, true);
-        }
-
+        // The roster decision only decides that this panel needs work. The write re-reads roles under the
+        // widget gate, so a role removed before the commit cannot disable auto-kick.
+        PanelReconciliationDecision committed = decision;
         TrackedWidgetReconcileResult result = await member.ReconcileTrackedWidgetAsync(
             db,
             application.MessageId,
@@ -233,12 +215,35 @@ internal sealed class StatusPanelReconciliationService(
                 decision.DisableAutoKick,
                 redraw,
                 decision.Detach),
-            (current, include) => client.EditTrackedAsync(current, include, ct));
+            (current, include) => client.EditTrackedAsync(current, include, ct),
+            async fresh =>
+            {
+                LiveMember probed = await client.ProbeMemberAsync(config.GuildId, fresh.MemberId, ct);
+                PanelReconciliationDecision again = StatusPanelReconciliationPolicy.DecideTracked(
+                    fresh, fetch.Panel, probed, config.StrangerRoleId, config.MemberRoleId);
+                bool againRedraw = again.Disposition == PanelDisposition.RedrawTracked;
+                bool againWork = again.Disposition != PanelDisposition.Retry &&
+                                 (againRedraw || again.Detach || again.TransitionTo is not null || again.DisableAutoKick);
+                if (!againWork)
+                {
+                    return null;
+                }
+
+                committed = again;
+                return new TrackedWidgetReconciliation(
+                    again.TransitionTo,
+                    again.TransitionFrom,
+                    again.TransitionReason,
+                    again.DisableAutoKick,
+                    againRedraw,
+                    again.Detach);
+            });
         if (result == TrackedWidgetReconcileResult.Applied)
         {
             logger.LogInformation(
                 "Reconciled status panel {MessageId} for {MemberId}: transition={Transition} redraw={Redraw} detach={Detach}",
-                application.MessageId, member.ID, decision.TransitionTo, redraw, decision.Detach);
+                application.MessageId, member.ID, committed.TransitionTo, committed.Disposition == PanelDisposition.RedrawTracked, committed.Detach);
+            decision = committed;
         }
 
         bool leavesMemberActions = decision.Detach &&
@@ -249,6 +254,7 @@ internal sealed class StatusPanelReconciliationService(
             TrackedWidgetReconcileResult.Applied => new TrackedPass(true, true, !decision.Detach || leavesMemberActions),
             // The widget was replaced. History must still be able to find the old message after the cursor moves on.
             TrackedWidgetReconcileResult.Superseded => new TrackedPass(false, false, true),
+            TrackedWidgetReconcileResult.Deferred => new TrackedPass(true, false, true),
             _ => new TrackedPass(true, false, true)
         };
     }
@@ -352,7 +358,6 @@ internal sealed class StatusPanelReconciliationService(
                 break;
             }
 
-            ulong? failed = null;
             foreach (StatusPanelView message in batch.Messages)
             {
                 ct.ThrowIfCancellationRequested();
@@ -361,15 +366,11 @@ internal sealed class StatusPanelReconciliationService(
                 {
                     edits++;
                 }
-                else if (outcome == HistoryOutcome.Retry)
-                {
-                    failed = message.MessageId;
-                    break;
-                }
             }
 
+            // A retry stays on the watch list. It does not keep later panels on this page from being repaired.
             PanelScanStep step = StatusPanelReconciliationPolicy.AdvanceBacklog(
-                cursor, batch.Messages.Select(message => message.MessageId).ToArray(), PageSize, failed.HasValue);
+                cursor, batch.Messages.Select(message => message.MessageId).ToArray(), PageSize, retry: false);
             cursor = step.Cursor;
             state = await SaveCursorAsync(state, config, cursor, watch);
             if (step.Halt)
@@ -403,7 +404,6 @@ internal sealed class StatusPanelReconciliationService(
             }
 
             List<StatusPanelView> ordered = batch.Messages.OrderBy(message => message.MessageId).ToList();
-            ulong? failed = null;
             foreach (StatusPanelView message in ordered)
             {
                 ct.ThrowIfCancellationRequested();
@@ -412,15 +412,11 @@ internal sealed class StatusPanelReconciliationService(
                 {
                     edits++;
                 }
-                else if (outcome == HistoryOutcome.Retry)
-                {
-                    failed = message.MessageId;
-                    break;
-                }
             }
 
+            // A retry stays on the watch list, so the high-water mark can move past it.
             PanelScanStep step = StatusPanelReconciliationPolicy.AdvanceForward(
-                cursor, ordered.Select(message => message.MessageId).ToArray(), PageSize, failed);
+                cursor, ordered.Select(message => message.MessageId).ToArray(), PageSize, retryFromMessageId: null);
             cursor = step.Cursor;
             await SaveCursorAsync(state, config, cursor, watch);
             if (step.Halt || step.PageComplete)

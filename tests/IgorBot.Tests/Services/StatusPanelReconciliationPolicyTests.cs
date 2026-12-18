@@ -243,6 +243,21 @@ public sealed class StatusPanelReconciliationPolicyTests
     }
 
     [Fact]
+    public void DecideDetached_UnpublishedApplicantPanel_WaitsForTheApplicationLink()
+    {
+        GuildMember applicant = Member(MemberStatus.Onboarding);
+        StatusPanelView fresh = Panel(applicant.ID, nameof(MemberStatus.Onboarding),
+            Button(applicant.ID, GuildMember.StrangerCommandKick, "Kick"));
+
+        StatusPanelReconciliationPolicy.DecideDetached(applicant, fresh, LiveMember.InGuild(StrangerRole))
+            .Disposition.Should().Be(PanelDisposition.Retry);
+
+        StatusPanelView settled = fresh with { CreatedAt = DateTimeOffset.UtcNow - StatusPanelReconciliationPolicy.UnpublishedPanelGrace - TimeSpan.FromSeconds(1) };
+        StatusPanelReconciliationPolicy.DecideDetached(applicant, settled, LiveMember.InGuild(StrangerRole))
+            .Disposition.Should().Be(PanelDisposition.ReplaceButtons);
+    }
+
+    [Fact]
     public void DecideDetached_FullMemberCurrentPanel_KeepsEnabledKickAndBan()
     {
         GuildMember member = Member(MemberStatus.FullMember);

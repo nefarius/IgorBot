@@ -817,7 +817,8 @@ internal sealed partial class GuildMember
         DB db,
         ulong messageId,
         TrackedWidgetReconciliation instruction,
-        Func<GuildMember, bool, Task<PanelEditResult>> edit)
+        Func<GuildMember, bool, Task<PanelEditResult>> edit,
+        Func<GuildMember, Task<TrackedWidgetReconciliation?>>? refresh = null)
     {
         TrackedWidgetReconcileResult result = TrackedWidgetReconcileResult.Superseded;
         await WithApplicationWidgetGateAsync(async () =>
@@ -829,6 +830,18 @@ internal sealed partial class GuildMember
             }
 
             TrackedWidgetReconciliation step = instruction;
+            if (refresh is not null)
+            {
+                // Read roles after the gate and the reload, immediately before the write.
+                TrackedWidgetReconciliation? refreshed = await refresh(source);
+                if (refreshed is null)
+                {
+                    result = TrackedWidgetReconcileResult.Deferred;
+                    return;
+                }
+
+                step = refreshed.Value;
+            }
             if (step.TransitionTo is MemberStatus next && source.Status != next)
             {
                 MemberStatus before = source.Status;
@@ -882,7 +895,8 @@ internal sealed partial class GuildMember
                     return;
                 }
 
-                if (edited == PanelEditResult.Missing)
+                bool activeApplicant = source.CanShowApplicationActions && !source.HasLeftGuild;
+                if (edited == PanelEditResult.Missing && !activeApplicant)
                 {
                     step = step with { Detach = true };
                 }

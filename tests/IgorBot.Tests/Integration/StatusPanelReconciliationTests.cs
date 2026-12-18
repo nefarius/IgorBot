@@ -234,15 +234,16 @@ public sealed class StatusPanelReconciliationTests(MongoFixture mongo) : IAsyncL
 
         await service.ReconcileGuildAsync(GuildId);
 
-        (await _db.Find<StatusPanelReconciliationState>().OneAsync($"{GuildId}-{ChannelId}"))!
-            .BacklogScanComplete.Should().BeFalse();
+        StatusPanelReconciliationState paused =
+            (await _db.Find<StatusPanelReconciliationState>().OneAsync($"{GuildId}-{ChannelId}"))!;
+        paused.WatchMessageIds.Should().Contain(15UL);
         panels.PreservedEdits.Should().BeEmpty();
 
         await service.ReconcileGuildAsync(GuildId);
 
         panels.PreservedEdits.Should().ContainSingle().Which.MessageId.Should().Be(15);
         (await _db.Find<StatusPanelReconciliationState>().OneAsync($"{GuildId}-{ChannelId}"))!
-            .BacklogScanComplete.Should().BeTrue();
+            .WatchMessageIds.Should().NotContain(15UL);
     }
 
     [Fact]
@@ -402,30 +403,53 @@ public sealed class StatusPanelReconciliationTests(MongoFixture mongo) : IAsyncL
     }
 
     [Fact]
-    public async Task UnavailableHistoryEdit_DoesNotAdvanceTheCursor()
+    public async Task HistoryScan_RepairsLaterPanelsWhenOneEditStaysUnavailable()
     {
         FakePanels panels = new()
         {
-            UnavailablePreserve = 1,
+            StuckPreserve = { 30 },
             Messages =
             [
-                View(80, "missing", nameof(MemberStatus.Onboarding),
+                View(20, "missing", nameof(MemberStatus.Onboarding),
+                    Button("missing", StrangerApplicationEmbed.StrangerCommandPromote, "Promote")),
+                View(30, "missing", nameof(MemberStatus.Onboarding),
                     Button("missing", StrangerApplicationEmbed.StrangerCommandPromote, "Promote"))
             ]
         };
-        StatusPanelReconciliationService service = Service(panels);
 
-        await service.ReconcileGuildAsync(GuildId);
+        await Service(panels).ReconcileGuildAsync(GuildId);
 
-        (await _db.Find<StatusPanelReconciliationState>().OneAsync($"{GuildId}-{ChannelId}"))!
-            .BacklogScanComplete.Should().BeFalse();
-        panels.PreservedEdits.Should().BeEmpty();
+        panels.PreservedEdits.Should().ContainSingle()
+            .Which.Should().Be(new PreservedEdit(20, 0));
+        StatusPanelReconciliationState state =
+            (await _db.Find<StatusPanelReconciliationState>().OneAsync($"{GuildId}-{ChannelId}"))!;
+        state.BacklogScanComplete.Should().BeTrue();
+        state.HighWaterMessageId.Should().Be(30);
+        state.WatchMessageIds.Should().Contain(30UL);
+    }
 
-        await service.ReconcileGuildAsync(GuildId);
+    [Fact]
+    public async Task MissingEdit_KeepsAnActiveApplicationAndDetachesADeparture()
+    {
+        GuildMember active = await SeedAsync(MemberStatus.Onboarding, messageId: 81, submitted: false, memberId: 81);
+        GuildMember kicked = await SeedAsync(MemberStatus.KickedByModerator, messageId: 82, submitted: true, memberId: 82);
+        FakePanels panels = new()
+        {
+            MissingTracked = { active.ID, kicked.ID },
+            Roster = { [active.MemberId] = LiveMember.InGuild(StrangerRole) },
+            Messages =
+            [
+                View(81, active.ID, nameof(MemberStatus.Onboarding),
+                    Button(active.ID, GuildMember.StrangerCommandKick, "Kick")),
+                View(82, kicked.ID, nameof(MemberStatus.KickedByModerator),
+                    Button(ApplicationId(82), StrangerApplicationEmbed.StrangerCommandPromote, "Promote"))
+            ]
+        };
 
-        panels.PreservedEdits.Should().ContainSingle().Which.MessageId.Should().Be(80);
-        (await _db.Find<StatusPanelReconciliationState>().OneAsync($"{GuildId}-{ChannelId}"))!
-            .BacklogScanComplete.Should().BeTrue();
+        await Service(panels).ReconcileGuildAsync(GuildId);
+
+        (await _db.Find<GuildMember>().OneAsync(active.ID))!.Application.Should().NotBeNull();
+        (await _db.Find<GuildMember>().OneAsync(kicked.ID))!.Application.Should().BeNull();
     }
 
     [Fact]
@@ -549,7 +573,11 @@ public sealed class StatusPanelReconciliationTests(MongoFixture mongo) : IAsyncL
 
         public HashSet<string> UnavailableTracked { get; } = [];
 
+        public HashSet<string> MissingTracked { get; } = [];
+
         public int UnavailablePreserve { get; set; }
+
+        public HashSet<ulong> StuckPreserve { get; } = [];
 
         public List<StatusPanelView> Messages { get; set; } = [];
 
@@ -632,6 +660,11 @@ public sealed class StatusPanelReconciliationTests(MongoFixture mongo) : IAsyncL
                 return Task.FromResult(PanelEditResult.Unavailable);
             }
 
+            if (MissingTracked.Contains(member.ID))
+            {
+                return Task.FromResult(PanelEditResult.Missing);
+            }
+
             TrackedEdits.Add(new TrackedEdit(member.ID, member.Status, includeApplicationActions));
             return Task.FromResult(PanelEditResult.Edited);
         }
@@ -649,9 +682,13 @@ public sealed class StatusPanelReconciliationTests(MongoFixture mongo) : IAsyncL
                 throw new InvalidOperationException("transient discord failure");
             }
 
-            if (UnavailablePreserve > 0)
+            if (StuckPreserve.Contains(messageId) || UnavailablePreserve > 0)
             {
-                UnavailablePreserve--;
+                if (UnavailablePreserve > 0)
+                {
+                    UnavailablePreserve--;
+                }
+
                 return Task.FromResult(PanelEditResult.Unavailable);
             }
 
