@@ -446,7 +446,7 @@ internal static class StatusPanelReconciliationPolicy
             autoKickEnabled);
     }
 
-    private static bool IsUnconfirmedRemoval(MemberStatus status) =>
+    internal static bool IsUnconfirmedRemoval(MemberStatus status) =>
         status is MemberStatus.AutoKicked or MemberStatus.KickedByModerator
             or MemberStatus.BannedByModerator or MemberStatus.BannedByHoneypot;
 

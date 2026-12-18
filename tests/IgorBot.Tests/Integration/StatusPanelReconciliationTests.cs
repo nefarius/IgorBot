@@ -275,6 +275,22 @@ public sealed class StatusPanelReconciliationTests(MongoFixture mongo) : IAsyncL
     }
 
     [Fact]
+    public async Task MissingPanel_KeepsAnApplicationWhileRemovalIsUnconfirmed()
+    {
+        GuildMember member = await SeedAsync(MemberStatus.AutoKicked, messageId: 506, submitted: false, memberId: 46);
+        FakePanels panels = new()
+        {
+            Roster = { [member.MemberId] = LiveMember.InGuild(StrangerRole) }
+        };
+
+        await Service(panels).ReconcileGuildAsync(GuildId);
+
+        GuildMember loaded = (await _db.Find<GuildMember>().OneAsync(member.ID))!;
+        loaded.Status.Should().Be(MemberStatus.AutoKicked);
+        loaded.Application.Should().NotBeNull();
+    }
+
+    [Fact]
     public async Task MissingPanel_DetachesADepartedMember()
     {
         GuildMember member = await SeedAsync(MemberStatus.KickedByModerator, messageId: 502, submitted: true);

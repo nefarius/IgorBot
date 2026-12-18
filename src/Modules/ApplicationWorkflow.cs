@@ -88,10 +88,13 @@ internal partial class ApplicationWorkflow(
 
                         StrangerApplicationEmbed? application = dbMember.Application;
 
-                        // Kick and ban name the member document. They stay usable after the application
-                        // link is removed. Promote and disable-auto-kick still require that record.
-                        bool memberAction = route.Action is GuildMember.StrangerCommandKick or GuildMember.StrangerCommandBan;
-                        if (application is null && !memberAction)
+                        // Kick and ban on a detached panel name the member document. They stay usable for a
+                        // full member or someone whose stranger role was removed. A rejoin clears the
+                        // application and returns the member to New, and those old buttons must not apply.
+                        bool retainedMemberAction =
+                            route.Action is GuildMember.StrangerCommandKick or GuildMember.StrangerCommandBan &&
+                            dbMember.Status is MemberStatus.FullMember or MemberStatus.StrangerRoleRemoved;
+                        if (application is null && !retainedMemberAction)
                         {
                             logger.LogError("DB Entry with {Id} not found", route.DatabaseId);
                             await ReportMissingEntryAsync(args, "Application entry not found in database!");
@@ -358,8 +361,8 @@ internal partial class ApplicationWorkflow(
     }
 
     /// <summary>
-    ///     Builds a webhook edit that restores the original message (with buttons re-enabled) so moderators
-    ///     can retry after an error.
+    ///     Builds a webhook edit that restores the original message so moderators can retry after an error.
+    ///     Buttons keep the disabled state they had when the interaction started.
     /// </summary>
     private static DiscordWebhookBuilder BuildRestoredWidget(DiscordMessage message)
     {
@@ -377,7 +380,7 @@ internal partial class ApplicationWorkflow(
             {
                 if (component is DiscordButtonComponent button)
                 {
-                    cloned.Add(new DiscordButtonComponent(button).Enable());
+                    cloned.Add(new DiscordButtonComponent(button));
                 }
             }
 

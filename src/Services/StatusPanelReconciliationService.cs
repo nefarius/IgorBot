@@ -165,6 +165,20 @@ internal sealed class StatusPanelReconciliationService(
                 return new TrackedPass(true, false, false);
             }
 
+            // A missing panel is not confirmation that a kick or ban finished. Keep the application
+            // until Discord shows the member is gone, so a failed removal can still roll back.
+            if (StatusPanelReconciliationPolicy.IsUnconfirmedRemoval(member.Status))
+            {
+                LiveMember presence = await client.ProbeMemberAsync(config.GuildId, member.MemberId, ct);
+                if (presence.Membership != LiveMembership.NotInGuild)
+                {
+                    logger.LogInformation(
+                        "Status panel {MessageId} for {MemberId} is missing during {Status}; keeping the application",
+                        application.MessageId, member.ID, member.Status);
+                    return new TrackedPass(true, false, true);
+                }
+            }
+
             TrackedWidgetReconcileResult detached = await member.ReconcileTrackedWidgetAsync(
                 db,
                 application.MessageId,
