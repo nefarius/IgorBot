@@ -218,6 +218,32 @@ public sealed class StatusPanelReconciliationTests(MongoFixture mongo) : IAsyncL
     }
 
     [Fact]
+    public async Task HistoryBackfill_UnreadablePageKeepsCursorUntilAccessReturns()
+    {
+        FakePanels panels = new()
+        {
+            Messages = [.. new ulong[] { 10, 20, 30 }.Select(id =>
+                View(id, "missing", nameof(MemberStatus.Onboarding),
+                    Button("missing", GuildMember.StrangerCommandKick, "Kick")))]
+        };
+        await Service(panels, pageSize: 2, maxPages: 1).ReconcileGuildAsync(GuildId);
+
+        panels.BeforeUnavailable = true;
+        await Service(panels, pageSize: 2).ReconcileGuildAsync(GuildId);
+        string key = $"{GuildId}-{ChannelId}";
+        StatusPanelReconciliationState paused = (await _db.Find<StatusPanelReconciliationState>().OneAsync(key))!;
+        paused.BacklogScanComplete.Should().BeFalse();
+        paused.BacklogBeforeMessageId.Should().Be(20);
+        paused.HighWaterMessageId.Should().Be(30);
+        panels.PreservedEdits.Should().NotContain(edit => edit.MessageId == 10);
+
+        panels.BeforeUnavailable = false;
+        await Service(panels, pageSize: 2).ReconcileGuildAsync(GuildId);
+        panels.PreservedEdits.Should().ContainSingle(edit => edit.MessageId == 10 && edit.ButtonCount == 0);
+        (await _db.Find<StatusPanelReconciliationState>().OneAsync(key))!.BacklogScanComplete.Should().BeTrue();
+    }
+
+    [Fact]
     public async Task HistoryBackfill_RetriesTheSamePageAfterATransientEditFailure()
     {
         FakePanels panels = new()
@@ -700,6 +726,37 @@ public sealed class StatusPanelReconciliationTests(MongoFixture mongo) : IAsyncL
     }
 
     [Fact]
+    public async Task RemovalMark_OverlappingClicksCannotBothOwnTheSameKick()
+    {
+        GuildMember first = await SeedAsync(MemberStatus.FullMember, null, false, memberId: 97);
+        GuildMember second = (await _db.Find<GuildMember>().OneAsync(first.ID))!;
+        MemberRemovalFlight.TryEnter(first.ID).Should().BeTrue();
+        try
+        {
+            (await first.TryMarkRemovalAsync(_db, MemberStatus.KickedByModerator, first.JoinedAt, "kick", 1))
+                .Should().Be(MemberStatus.FullMember);
+
+            // Force the second click after the first mark but before the first Discord call completes.
+            if (MemberRemovalFlight.TryEnter(second.ID))
+            {
+                try
+                {
+                    (await second.TryMarkRemovalAsync(_db, MemberStatus.KickedByModerator, second.JoinedAt, "kick", 2))
+                        .Should().BeNull("the second click must not receive authority to undo the first kick");
+                }
+                finally
+                {
+                    MemberRemovalFlight.Exit(second.ID);
+                }
+            }
+        }
+        finally
+        {
+            MemberRemovalFlight.Exit(first.ID);
+        }
+    }
+
+    [Fact]
     public async Task RemovalMark_ReplacesThePersistedStatusRatherThanTheStaleSnapshot()
     {
         GuildMember stale = await SeedAsync(
@@ -773,6 +830,19 @@ public sealed class StatusPanelReconciliationTests(MongoFixture mongo) : IAsyncL
         GuildMember loaded = (await _db.Find<GuildMember>().OneAsync(member.ID))!;
         loaded.Status.Should().Be(MemberStatus.FullMember);
         loaded.Application.Should().NotBeNull();
+
+        // A later run sees stable stranger-only roles. Screening queries QuestionnaireSubmitted.
+        panels.Roster[member.MemberId] = LiveMember.InGuild(StrangerRole);
+        panels.Messages = [View(94, member.ID, nameof(MemberStatus.FullMember),
+            Button(member.ID, GuildMember.StrangerCommandKick, "Kick"),
+            Button(member.ID, GuildMember.StrangerCommandBan, "Ban"))];
+        panels.TrackedEdits.Clear();
+        await Service(panels).ReconcileGuildAsync(GuildId);
+
+        GuildMember retried = (await _db.Find<GuildMember>().OneAsync(member.ID))!;
+        retried.Application!.QuestionnaireSubmittedAt.Should().Be(member.Application!.QuestionnaireSubmittedAt);
+        retried.Status.Should().Be(MemberStatus.QuestionnaireSubmitted);
+        panels.TrackedEdits.Should().ContainSingle().Which.IncludeApplicationActions.Should().BeTrue();
     }
 
     [Fact]
@@ -938,6 +1008,8 @@ public sealed class StatusPanelReconciliationTests(MongoFixture mongo) : IAsyncL
 
         public int BeforeCalls { get; private set; }
 
+        public bool BeforeUnavailable { get; set; }
+
         public int AfterCalls { get; private set; }
 
         public ulong? FailPreserveMessageId { get; set; }
@@ -1006,6 +1078,11 @@ public sealed class StatusPanelReconciliationTests(MongoFixture mongo) : IAsyncL
             ulong guildId, ulong channelId, ulong beforeId, int limit, CancellationToken ct)
         {
             BeforeCalls++;
+            if (BeforeUnavailable)
+            {
+                return Task.FromResult(PanelPage.Failed);
+            }
+
             return Task.FromResult(Page(
                 Messages.Where(message => message.MessageId < beforeId).OrderByDescending(message => message.MessageId).Take(limit)));
         }
