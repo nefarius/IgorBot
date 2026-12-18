@@ -269,7 +269,9 @@ internal static class StatusPanelReconciliationPolicy
         }
         else if (inGuild && rolesConfigured && live.HasRole(memberRoleId) && live.HasRole(strangerRoleId))
         {
-            disableAutoKick = member.Application.IsAutoKickEnabled;
+            // Both roles mean a promotion is still open. Leave the idle-kick flag alone: it is also
+            // the moderator's opt-out, and a later stranger-only pass cannot tell a glimpse from that click.
+            // Kick Stale already skips anyone who currently holds the member role.
             detach = false;
             includeApplicationActions = true;
         }

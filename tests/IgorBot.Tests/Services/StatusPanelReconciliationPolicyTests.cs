@@ -223,7 +223,7 @@ public sealed class StatusPanelReconciliationPolicyTests
     }
 
     [Fact]
-    public void DecideTracked_PartialPromotion_DisablesAutoKickWithoutDetaching()
+    public void DecideTracked_PartialPromotion_KeepsTheIdleKickWithoutDetaching()
     {
         GuildMember member = Member(MemberStatus.QuestionnaireSubmitted, App());
         PanelReconciliationDecision decision = StatusPanelReconciliationPolicy.DecideTracked(
@@ -239,10 +239,10 @@ public sealed class StatusPanelReconciliationPolicyTests
 
         decision.TransitionTo.Should().BeNull();
         decision.Detach.Should().BeFalse();
-        decision.DisableAutoKick.Should().BeTrue();
+        decision.DisableAutoKick.Should().BeFalse();
         decision.Disposition.Should().Be(PanelDisposition.RedrawTracked);
         decision.Buttons.SelectMany(row => row).Select(button => button.Label)
-            .Should().Equal("Kick", "Ban", "Promote");
+            .Should().Equal("Kick", "Ban", "Promote", "Disable auto-kick");
     }
 
     [Fact]

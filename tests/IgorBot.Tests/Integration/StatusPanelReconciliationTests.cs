@@ -80,7 +80,7 @@ public sealed class StatusPanelReconciliationTests(MongoFixture mongo) : IAsyncL
     }
 
     [Fact]
-    public async Task LiveRoles_PromoteOrRemoveStrangerAndDisablePartialAutoKick()
+    public async Task LiveRoles_PromoteOrRemoveStrangerAndKeepPartialAutoKick()
     {
         GuildMember promoted = await SeedAsync(MemberStatus.Onboarding, messageId: 301, submitted: false, memberId: 31);
         GuildMember removed = await SeedAsync(MemberStatus.Onboarding, messageId: 302, submitted: false, memberId: 32);
@@ -114,7 +114,7 @@ public sealed class StatusPanelReconciliationTests(MongoFixture mongo) : IAsyncL
         GuildMember partialLoaded = (await _db.Find<GuildMember>().OneAsync(partial.ID))!;
         partialLoaded.Status.Should().Be(MemberStatus.QuestionnaireSubmitted);
         partialLoaded.Application.Should().NotBeNull();
-        partialLoaded.Application!.IsAutoKickEnabled.Should().BeFalse();
+        partialLoaded.Application!.IsAutoKickEnabled.Should().BeTrue();
         panels.TrackedEdits.Should().Contain(edit => edit.MemberId == partial.ID && edit.IncludeApplicationActions);
     }
 
