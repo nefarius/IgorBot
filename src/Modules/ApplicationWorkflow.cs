@@ -8,6 +8,7 @@ using IgorBot.Schema;
 using IgorBot.Services;
 using IgorBot.Util;
 
+using MongoDB.Driver;
 using MongoDB.Entities;
 
 namespace IgorBot.Modules;
@@ -55,15 +56,73 @@ internal partial class ApplicationWorkflow(
 
         logger.LogDebug("Got {Collection} - {Id} with action {Action}", route.Category, route.DatabaseId, route.Action);
 
-        await args.Interaction.CreateResponseAsync(
-            DiscordInteractionResponseType.UpdateMessage,
-            BuildBusyMirror(args.Message));
+        // Admit the removal before the panel is disabled when the gate is free, so reconciliation
+        // does not turn the button back on. A detach commit already holding the gate must not delay
+        // Discord's acknowledgement, so that click is announced and claimed after the response.
+        bool removal = route.Category == "strangers" &&
+                       route.Action is GuildMember.StrangerCommandKick or GuildMember.StrangerCommandBan;
+        bool claimed = removal && MemberRemovalFlight.TryEnter(route.DatabaseId);
+        bool announced = false;
+        if (removal && !claimed)
+        {
+            if (!MemberRemovalFlight.TryAnnounce(route.DatabaseId))
+            {
+                await args.Interaction.CreateResponseAsync(
+                    DiscordInteractionResponseType.ChannelMessageWithSource,
+                    new DiscordInteractionResponseBuilder()
+                        .WithContent("A removal is already in progress for this member.")
+                        .AsEphemeral(true));
+                return;
+            }
+
+            announced = true;
+        }
+
+        try
+        {
+            await args.Interaction.CreateResponseAsync(
+                DiscordInteractionResponseType.UpdateMessage,
+                BuildBusyMirror(args.Message));
+        }
+        catch
+        {
+            if (claimed)
+            {
+                MemberRemovalFlight.Exit(route.DatabaseId);
+            }
+            else if (announced)
+            {
+                MemberRemovalFlight.Renounce(route.DatabaseId);
+            }
+
+            throw;
+        }
+
+        if (removal && lifetime.ApplicationStopping.IsCancellationRequested)
+        {
+            if (claimed)
+            {
+                MemberRemovalFlight.Exit(route.DatabaseId);
+            }
+            else if (announced)
+            {
+                MemberRemovalFlight.Renounce(route.DatabaseId);
+            }
+
+            return;
+        }
 
         ObservableBackgroundWork.Run(async cancellationToken =>
         {
+            bool holdsClaim = claimed;
             try
             {
                 cancellationToken.ThrowIfCancellationRequested();
+                if (announced)
+                {
+                    await MemberRemovalFlight.EnterAsync(route.DatabaseId);
+                    holdsClaim = true;
+                }
                 switch (route.Category)
                 {
                     case "strangers":
@@ -88,7 +147,47 @@ internal partial class ApplicationWorkflow(
 
                         StrangerApplicationEmbed? application = dbMember.Application;
 
-                        if (application is null)
+                        // Kick and ban name the member document, so they still resolve after a rejoin
+                        // attaches a new application. A panel posted before this stay must not remove it.
+                        DateTime admittedJoinedAt = dbMember.JoinedAt;
+                        bool panelPredatesStay =
+                            route.Action is (GuildMember.StrangerCommandKick or GuildMember.StrangerCommandBan) &&
+                            StatusPanelReconciliationPolicy.PanelPredatesCurrentMembership(
+                                args.Message.Timestamp, admittedJoinedAt);
+                        if (panelPredatesStay)
+                        {
+                            logger.LogWarning(
+                                "Kick or ban ignored: panel {MessageId} predates the current stay of {MemberId}",
+                                args.Message.Id, dbMember.ID);
+                            await ReportMissingEntryAsync(
+                                args, "This panel belongs to an earlier stay and was not applied.", sender, dbMember);
+                            break;
+                        }
+
+                        // Kick and ban on a detached panel stay usable for a full member, someone whose
+                        // stranger role was removed, or a removal that was recorded and never sent.
+                        bool retainedMemberAction = StatusPanelReconciliationPolicy.IsRetainedMemberAction(
+                            application is not null,
+                            route.Action,
+                            dbMember.Status,
+                            panelPredatesJoin: false);
+                        ulong panelChannelId = args.Channel?.Id ?? args.Message.ChannelId;
+                        if (retainedMemberAction &&
+                            !StatusPanelReconciliationPolicy.RetainedPanelInCurrentStatusChannel(
+                                panelChannelId, guildConfig.StrangerStatusChannelId))
+                        {
+                            logger.LogWarning(
+                                "Kick or ban ignored: panel {MessageId} is outside the current status channel for {MemberId}",
+                                args.Message.Id, dbMember.ID);
+                            await ReportMissingEntryAsync(
+                                args,
+                                "This panel is not in the current status channel and was not applied.",
+                                sender,
+                                dbMember);
+                            break;
+                        }
+
+                        if (application is null && !retainedMemberAction)
                         {
                             logger.LogError("DB Entry with {Id} not found", route.DatabaseId);
                             await ReportMissingEntryAsync(args, "Application entry not found in database!");
@@ -99,7 +198,8 @@ internal partial class ApplicationWorkflow(
 
                         try
                         {
-                            member = await args.Guild.GetMemberAsync(dbMember.MemberId);
+                            // A completed kick may still be visible in the gateway cache.
+                            member = await args.Guild.GetMemberAsync(dbMember.MemberId, removal);
                         }
                         catch (NotFoundException)
                         {
@@ -107,16 +207,32 @@ internal partial class ApplicationWorkflow(
                             break;
                         }
 
+                        // The database join is unchanged when the bot missed the leave and the rejoin.
+                        // Discord's own join time is what says this panel belongs to the previous stay.
+                        if (route.Action is (GuildMember.StrangerCommandKick or GuildMember.StrangerCommandBan) &&
+                            StatusPanelReconciliationPolicy.PanelPredatesDiscordJoin(
+                                args.Message.Timestamp, member.JoinedAt))
+                        {
+                            logger.LogWarning(
+                                "Kick or ban ignored: panel {MessageId} predates Discord's join for {MemberId}",
+                                args.Message.Id, dbMember.ID);
+                            await ReportMissingEntryAsync(
+                                args, "This panel belongs to an earlier stay and was not applied.", sender, dbMember);
+                            break;
+                        }
+
                         switch (route.Action)
                         {
                             case GuildMember.StrangerCommandKick:
 
-                                await HandleStrangerKick(args, sender, dbMember, member);
+                                await HandleStrangerKick(
+                                    args, sender, dbMember, member, retainedMemberAction ? admittedJoinedAt : null);
                                 break;
 
                             case GuildMember.StrangerCommandBan:
 
-                                await HandleStrangerBan(args, sender, dbMember, member);
+                                await HandleStrangerBan(
+                                    args, sender, dbMember, member, retainedMemberAction ? admittedJoinedAt : null);
                                 break;
 
                             case StrangerApplicationEmbed.StrangerCommandPromote:
@@ -162,6 +278,17 @@ internal partial class ApplicationWorkflow(
                     logger.LogError(editEx, "Failed to restore widget after interaction error");
                 }
             }
+            finally
+            {
+                if (holdsClaim)
+                {
+                    MemberRemovalFlight.Exit(route.DatabaseId);
+                }
+                else if (announced)
+                {
+                    MemberRemovalFlight.Renounce(route.DatabaseId);
+                }
+            }
         }, lifetime.ApplicationStopping, logger, "component interaction");
     }
 
@@ -176,16 +303,29 @@ internal partial class ApplicationWorkflow(
 
     private async Task HandleStrangerBan(ComponentInteractionCreatedEventArgs args, DiscordClient client,
         GuildMember entry,
-        DiscordMember member)
+        DiscordMember member,
+        DateTime? retainedJoinedAt)
     {
+        MemberRemovalFlight.Enter(entry.ID);
+        try
+        {
         logger.LogInformation("{User} initiating ban of {Member} (current status {Status})",
             args.User, member, entry.Status);
 
+        if (retainedJoinedAt is DateTime joinedAt &&
+            !await RetainedStayStillAdmitsRemovalAsync(entry, joinedAt, MemberStatus.BannedByModerator))
+        {
+            await RejectStaleRetainedPanelAsync(args);
+            return;
+        }
+
         // Pre-mark in DB so that the GuildMemberRemoved event that fires immediately
         // after BanAsync sees the correct terminal status even if this process restarts.
-        MemberStatus previousStatus = entry.Status;
-        if (!await entry.TryTransitionAsync(db, MemberStatus.BannedByModerator,
-                reason: args.User.ToString(), actorId: args.User.Id))
+        // The replaced status is the one persisted at the write, not the click's older snapshot.
+        DateTime admittedStay = retainedJoinedAt ?? entry.JoinedAt;
+        if (await entry.TryMarkRemovalAsync(
+                db, MemberStatus.BannedByModerator, admittedStay, args.User.ToString(), args.User.Id)
+            is not MemberStatus previousStatus)
         {
             logger.LogWarning("Ban of {Member} by {User} rejected: status changed concurrently", member, args.User);
             await args.Interaction.EditOriginalResponseAsync(BuildRestoredWidget(args.Message)
@@ -195,6 +335,12 @@ internal partial class ApplicationWorkflow(
 
         try
         {
+            if (!await RetainedStayStillMarkedAsync(entry, admittedStay, MemberStatus.BannedByModerator))
+            {
+                await RejectRejoinedBeforeRemovalAsync(args, member);
+                return;
+            }
+
             await member.BanAsync(TimeSpan.Zero);
 
             logger.LogInformation("{Member} ban completed by {User}", member, args.User);
@@ -207,7 +353,8 @@ internal partial class ApplicationWorkflow(
             {
                 await entry.TryTransitionAsync(db, previousStatus,
                     allowedFrom: [MemberStatus.BannedByModerator],
-                    reason: $"rollback after failed ban by {args.User}", actorId: args.User.Id);
+                    reason: $"rollback after failed ban by {args.User}", actorId: args.User.Id,
+                    extraMatch: StayMatch(admittedStay));
             }
             catch (Exception rollbackEx)
             {
@@ -219,21 +366,39 @@ internal partial class ApplicationWorkflow(
             throw;
         }
 
-        await entry.RespondToInteraction(args, client, db);
+        await FinishRemovalResponseAsync(args, client, entry, admittedStay);
+        }
+        finally
+        {
+            MemberRemovalFlight.Exit(entry.ID);
+        }
     }
 
     private async Task HandleStrangerKick(ComponentInteractionCreatedEventArgs args, DiscordClient client,
         GuildMember entry,
-        DiscordMember member)
+        DiscordMember member,
+        DateTime? retainedJoinedAt)
     {
+        MemberRemovalFlight.Enter(entry.ID);
+        try
+        {
         logger.LogInformation("{User} initiating kick of {Member} (current status {Status})",
             args.User, member, entry.Status);
 
+        if (retainedJoinedAt is DateTime joinedAt &&
+            !await RetainedStayStillAdmitsRemovalAsync(entry, joinedAt, MemberStatus.KickedByModerator))
+        {
+            await RejectStaleRetainedPanelAsync(args);
+            return;
+        }
+
         // Pre-mark in DB so that the GuildMemberRemoved event that fires immediately
         // after RemoveAsync sees the correct terminal status even if this process restarts.
-        MemberStatus previousStatus = entry.Status;
-        if (!await entry.TryTransitionAsync(db, MemberStatus.KickedByModerator,
-                reason: args.User.ToString(), actorId: args.User.Id))
+        // The replaced status is the one persisted at the write, not the click's older snapshot.
+        DateTime admittedStay = retainedJoinedAt ?? entry.JoinedAt;
+        if (await entry.TryMarkRemovalAsync(
+                db, MemberStatus.KickedByModerator, admittedStay, args.User.ToString(), args.User.Id)
+            is not MemberStatus previousStatus)
         {
             logger.LogWarning("Kick of {Member} by {User} rejected: status changed concurrently", member, args.User);
             await args.Interaction.EditOriginalResponseAsync(BuildRestoredWidget(args.Message)
@@ -243,6 +408,12 @@ internal partial class ApplicationWorkflow(
 
         try
         {
+            if (!await RetainedStayStillMarkedAsync(entry, admittedStay, MemberStatus.KickedByModerator))
+            {
+                await RejectRejoinedBeforeRemovalAsync(args, member);
+                return;
+            }
+
             await member.RemoveAsync();
 
             logger.LogInformation("{Member} kick completed by {User}", member, args.User);
@@ -255,7 +426,8 @@ internal partial class ApplicationWorkflow(
             {
                 await entry.TryTransitionAsync(db, previousStatus,
                     allowedFrom: [MemberStatus.KickedByModerator],
-                    reason: $"rollback after failed kick by {args.User}", actorId: args.User.Id);
+                    reason: $"rollback after failed kick by {args.User}", actorId: args.User.Id,
+                    extraMatch: StayMatch(admittedStay));
             }
             catch (Exception rollbackEx)
             {
@@ -267,7 +439,58 @@ internal partial class ApplicationWorkflow(
             throw;
         }
 
-        await entry.RespondToInteraction(args, client, db);
+        await FinishRemovalResponseAsync(args, client, entry, admittedStay);
+        }
+        finally
+        {
+            MemberRemovalFlight.Exit(entry.ID);
+        }
+    }
+
+    /// <summary>
+    ///     Publishes the removal on the panel that was clicked. The stay is checked on the same reload
+    ///     that builds the embed, so a rejoin keeps the clicked panel's embed and drops its buttons.
+    /// </summary>
+    private Task FinishRemovalResponseAsync(
+        ComponentInteractionCreatedEventArgs args,
+        DiscordClient client,
+        GuildMember entry,
+        DateTime admittedJoinedAt) =>
+        entry.RespondToInteraction(args, client, db, admittedJoinedAt);
+
+    private async Task<bool> RetainedStayStillAdmitsRemovalAsync(
+        GuildMember entry, DateTime admittedJoinedAt, MemberStatus marked)
+    {
+        GuildMember? current = await db.Find<GuildMember>().OneAsync(entry.ID);
+        return current is not null &&
+               StatusPanelReconciliationPolicy.RetainedRemovalMayStart(current, admittedJoinedAt, marked);
+    }
+
+    private async Task<bool> RetainedStayStillMarkedAsync(
+        GuildMember entry, DateTime admittedJoinedAt, MemberStatus marked)
+    {
+        GuildMember? current = await db.Find<GuildMember>().OneAsync(entry.ID);
+        return current is not null &&
+               StatusPanelReconciliationPolicy.RetainedRemovalMayFinish(current, admittedJoinedAt, marked);
+    }
+
+    private static Func<FilterDefinitionBuilder<GuildMember>, FilterDefinition<GuildMember>>? StayMatch(
+        DateTime? admittedJoinedAt) =>
+        admittedJoinedAt is DateTime joinedAt ? filters => filters.Eq(member => member.JoinedAt, joinedAt) : null;
+
+    private async Task RejectStaleRetainedPanelAsync(ComponentInteractionCreatedEventArgs args)
+    {
+        logger.LogWarning("Retained kick or ban ignored: panel no longer matches the member's current stay");
+        await args.Interaction.EditOriginalResponseAsync(BuildRestoredWidget(args.Message)
+            .WithContent("This panel belongs to an earlier stay and was not applied."));
+    }
+
+    private async Task RejectRejoinedBeforeRemovalAsync(
+        ComponentInteractionCreatedEventArgs args, DiscordMember member)
+    {
+        logger.LogWarning("Retained kick or ban was not sent: {Member} rejoined after the click", member);
+        await args.Interaction.EditOriginalResponseAsync(BuildRestoredWidget(args.Message)
+            .WithContent("This member rejoined before the removal was sent; the new stay was left unchanged."));
     }
 
     private async Task HandleStrangerDisableAutoKick(
@@ -355,8 +578,8 @@ internal partial class ApplicationWorkflow(
     }
 
     /// <summary>
-    ///     Builds a webhook edit that restores the original message (with buttons re-enabled) so moderators
-    ///     can retry after an error.
+    ///     Builds a webhook edit that restores the original message so moderators can retry after an error.
+    ///     Buttons keep the disabled state they had when the interaction started.
     /// </summary>
     private static DiscordWebhookBuilder BuildRestoredWidget(DiscordMessage message)
     {
@@ -374,7 +597,7 @@ internal partial class ApplicationWorkflow(
             {
                 if (component is DiscordButtonComponent button)
                 {
-                    cloned.Add(new DiscordButtonComponent(button).Enable());
+                    cloned.Add(new DiscordButtonComponent(button));
                 }
             }
 

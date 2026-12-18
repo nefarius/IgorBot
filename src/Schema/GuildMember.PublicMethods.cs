@@ -3,10 +3,11 @@ using DSharpPlus.Entities;
 using DSharpPlus.Exceptions;
 using DSharpPlus.EventArgs;
 
+using IgorBot.Services;
+using IgorBot.Util;
+
 using MongoDB.Driver;
 using MongoDB.Entities;
-
-using IgorBot.Util;
 
 using Serilog;
 
@@ -57,6 +58,71 @@ internal sealed partial class GuildMember
         allowedFrom ??= MemberTransitionPolicy.AllowedFrom(next);
         return TransitionCoreAsync(db, next, reason, actorId, allowedFrom, extraMatch);
     }
+
+    /// <summary>
+    ///     Records <paramref name="marked"/> only from the status persisted at the write.
+    ///     Returns that replaced status, or null when the stay changed or the write lost the race twice.
+    ///     A click that observed an older status must not roll a newer promotion back to it.
+    /// </summary>
+    internal async Task<MemberStatus?> TryMarkRemovalAsync(
+        DB db,
+        MemberStatus marked,
+        DateTime? retainedJoinedAt,
+        string? reason,
+        ulong? actorId)
+    {
+        for (int attempt = 0; attempt < 2; attempt++)
+        {
+            GuildMember? current = await db.Find<GuildMember>().OneAsync(ID);
+            if (current is null ||
+                (retainedJoinedAt is DateTime stay && current.JoinedAt != stay))
+            {
+                return null;
+            }
+
+            Status = current.Status;
+            StatusHistory = current.StatusHistory;
+
+            if (current.Status == marked)
+            {
+                if (!await TryTransitionAsync(
+                        db,
+                        marked,
+                        reason: reason,
+                        actorId: actorId,
+                        extraMatch: StayFilter(retainedJoinedAt)))
+                {
+                    return null;
+                }
+
+                return StatusPanelReconciliationPolicy.StatusToRestoreAfterFailedRemoval(current, marked);
+            }
+
+            IReadOnlyCollection<MemberStatus>? legal = MemberTransitionPolicy.AllowedFrom(marked);
+            if (legal is not null && !legal.Contains(current.Status))
+            {
+                return null;
+            }
+
+            MemberStatus observed = current.Status;
+            if (await TryTransitionAsync(
+                    db,
+                    marked,
+                    allowedFrom: [observed],
+                    reason: reason,
+                    actorId: actorId,
+                    extraMatch: StayFilter(retainedJoinedAt)))
+            {
+                return observed;
+            }
+        }
+
+        return null;
+    }
+
+    private static Func<FilterDefinitionBuilder<GuildMember>, FilterDefinition<GuildMember>>? StayFilter(
+        DateTime? retainedJoinedAt) =>
+        retainedJoinedAt is DateTime joined ? filters => filters.Eq(member => member.JoinedAt, joined) : null;
 
     private async Task<bool> TransitionCoreAsync(
         DB db,
@@ -430,11 +496,15 @@ internal sealed partial class GuildMember
     public async Task StampLeftAtAsync(DB db)
     {
         DateTime now = DateTime.UtcNow;
-        await db.Update<GuildMember>()
+        UpdateResult result = await db.Update<GuildMember>()
             .MatchID(ID)
+            .Match(m => m.JoinedAt == JoinedAt)
             .Modify(m => m.LeftAt, (DateTime?)now)
             .ExecuteAsync();
-        LeftAt = now;
+        if (result.MatchedCount > 0)
+        {
+            LeftAt = now;
+        }
     }
 
     /// <summary>
@@ -476,7 +546,8 @@ internal sealed partial class GuildMember
         string mention,
         MemberStatus initialStatus,
         string? initialReason,
-        MemberStatusEvent? initialEvent = null)
+        MemberStatusEvent? initialEvent = null,
+        DateTime? discordJoinedAt = null)
     {
         string id = $"{guildId}-{memberId}";
         DateTime now = DateTime.UtcNow;
@@ -489,6 +560,7 @@ internal sealed partial class GuildMember
             .SetOnInsert(m => m.Member, display)
             .SetOnInsert(m => m.Mention, mention)
             .SetOnInsert(m => m.JoinedAt, now)
+            .SetOnInsert(m => m.DiscordJoinedAt, discordJoinedAt)
             .SetOnInsert(m => m.Status, initialStatus)
             .SetOnInsert(m => m.StatusChangedAt, initialStatus == MemberStatus.Unknown ? null : (DateTime?)now)
             .SetOnInsert(m => m.StatusReason, initialReason)
@@ -529,7 +601,7 @@ internal sealed partial class GuildMember
     ///     detaches the old channel/widget and records a rejoin event. Skipped (returns <see langword="false" />)
     ///     when a honeypot ban was recorded moments ago, so a slow join handler cannot undo a ban that raced it.
     /// </summary>
-    public async Task<bool> ReactivateAsync(DB db)
+    public async Task<bool> ReactivateAsync(DB db, DateTime? discordJoinedAt = null)
     {
         DateTime now = DateTime.UtcNow;
         DateTime banCutoff = now - MemberTransitionPolicy.ExternalKickUpgradeWindow;
@@ -539,7 +611,7 @@ internal sealed partial class GuildMember
             From = Status, To = MemberStatus.New, At = now, Reason = "rejoin"
         };
 
-        UpdateResult result = await db.Update<GuildMember>()
+        var update = db.Update<GuildMember>()
             .MatchID(ID)
             .Match(f => !(f.Eq(m => m.Status, MemberStatus.BannedByHoneypot) &
                           f.Gt(m => m.StatusChangedAt, (DateTime?)banCutoff)))
@@ -558,8 +630,13 @@ internal sealed partial class GuildMember
             .Modify(m => m.RemovedByModeration, false)
             .Modify(m => m.Application, (StrangerApplicationEmbed?)null)
             .Modify(m => m.Channel, (NewbieChannel?)null)
-            .Modify(m => m.LastOnboardingDecision, (OnboardingDecisionRecord?)null)
-            .ExecuteAsync();
+            .Modify(m => m.LastOnboardingDecision, (OnboardingDecisionRecord?)null);
+        if (discordJoinedAt is DateTime discordJoin)
+        {
+            update = update.Modify(m => m.DiscordJoinedAt, (DateTime?)discordJoin);
+        }
+
+        UpdateResult result = await update.ExecuteAsync();
 
         if (result.MatchedCount == 0)
         {
@@ -569,6 +646,11 @@ internal sealed partial class GuildMember
 
         Reset();
         JoinedAt = now;
+        if (discordJoinedAt is DateTime recordedJoin)
+        {
+            DiscordJoinedAt = recordedJoin;
+        }
+
         return true;
     }
 
@@ -677,33 +759,39 @@ internal sealed partial class GuildMember
     }
 
     /// <summary>
+    ///     Builds the status message for this member's current application.
+    /// </summary>
+    internal DiscordMessageBuilder BuildApplicationWidgetMessage(DiscordClient client, bool includeApplicationActions)
+    {
+        if (Application is null)
+        {
+            throw new InvalidOperationException("Application is null, can't identify status widget.");
+        }
+
+        DiscordMessageBuilder status = new();
+        status.AddEmbed(GetStatusWidget(client));
+        foreach (IReadOnlyList<DiscordButtonComponent> row in GetStatusWidgetButtonRows(Application, includeApplicationActions))
+        {
+            status.AddActionRowComponent(row);
+        }
+
+        return status;
+    }
+
+    /// <summary>
     ///     Writes this instance's widget to Discord. Caller must already hold the member's widget gate.
     /// </summary>
     private async Task EditApplicationWidgetMessageAsync(DiscordClient client, bool isDeleted)
     {
         if (Application is null)
         {
-            throw new ArgumentNullException(nameof(Application), "Application is null, can't identify status widget.");
+            throw new InvalidOperationException("Application is null, can't identify status widget.");
         }
 
-        DiscordEmbedBuilder statusEmbed = GetStatusWidget(client);
-
-        DiscordMessageBuilder status = new();
-
-        status.AddEmbed(statusEmbed);
-
-        foreach (IReadOnlyList<DiscordButtonComponent> row in GetStatusWidgetButtonRows(Application, !isDeleted))
-        {
-            status.AddActionRowComponent(row);
-        }
-
+        DiscordMessageBuilder status = BuildApplicationWidgetMessage(client, !isDeleted);
         DiscordGuild guild = client.Guilds[GuildId];
-
-        DiscordChannel channel = guild.FindChannel(Application.ChannelId)
-                                 ?? throw new InvalidOperationException(
-                                     $"Application channel {Application.ChannelId} is not in the guild cache.");
+        DiscordChannel channel = guild.FindChannel(Application.ChannelId) ?? await guild.GetChannelAsync(Application.ChannelId);
         DiscordMessage statusMessage = await channel.GetMessageAsync(Application.MessageId);
-
         await statusMessage.ModifyAsync(status);
     }
 
@@ -712,11 +800,32 @@ internal sealed partial class GuildMember
     ///     Reloads the member first so a snapshot taken at click time cannot put buttons back
     ///     onto a panel whose application was deleted by a concurrent role or removal event.
     /// </summary>
-    public Task RespondToInteraction(ComponentInteractionCreatedEventArgs args, DiscordClient client, DB db)
+    public Task RespondToInteraction(
+        ComponentInteractionCreatedEventArgs args,
+        DiscordClient client,
+        DB db,
+        DateTime? admittedJoinedAt = null)
     {
         return WithApplicationWidgetGateAsync(async () =>
         {
             GuildMember source = await db.Find<GuildMember>().OneAsync(ID) ?? this;
+            // The stay check and the embed come from this reload. A rejoin that lands after an
+            // earlier read must not publish the new stay on the panel that was clicked.
+            if (admittedJoinedAt is DateTime admitted && source.JoinedAt != admitted)
+            {
+                Log.Information(
+                    "Removal of {MemberId} completed after a new stay began; leaving that stay off the old panel",
+                    ID);
+                DiscordWebhookBuilder inert = new();
+                foreach (DiscordEmbed embed in args.Message.Embeds)
+                {
+                    inert.AddEmbed(embed);
+                }
+
+                await args.Interaction.EditOriginalResponseAsync(inert);
+                return;
+            }
+
             // Kick and ban stay: their ids name the member, not a particular panel.
             // Promote and disable-auto-kick name an application message, so they belong only on that message.
             bool panelMatchesApplication = source.Application?.MessageId == args.Message.Id;
@@ -758,24 +867,33 @@ internal sealed partial class GuildMember
 
     /// <summary>
     ///     Updates the application widget with the last status and removes the application association with this member from
-    ///     the DB.
+    ///     the DB. Reloads under the widget gate so a stale snapshot cannot overwrite a newer panel or detach a rejoin's
+    ///     application.
     /// </summary>
     public Task DeleteApplicationWidget(DB db, DiscordClient client)
     {
-        return WithApplicationWidgetGateAsync(() => DeleteApplicationWidgetCore(db, client));
-    }
-
-    private async Task DeleteApplicationWidgetCore(DB db, DiscordClient client)
-    {
         if (Application is null)
         {
+            return Task.CompletedTask;
+        }
+
+        string capturedApplicationId = Application.ID;
+        return WithApplicationWidgetGateAsync(() => DeleteApplicationWidgetCore(db, client, capturedApplicationId));
+    }
+
+    private async Task DeleteApplicationWidgetCore(DB db, DiscordClient client, string capturedApplicationId)
+    {
+        GuildMember? source = await db.Find<GuildMember>().OneAsync(ID);
+        if (source is not { Application: { } application } || application.ID != capturedApplicationId)
+        {
+            // A rejoin attached a different widget. Leave that panel and its database link alone.
             return;
         }
 
         try
         {
             // Already inside the member gate. The public refresh takes that gate itself and would deadlock.
-            await EditApplicationWidgetMessageAsync(client, isDeleted: true);
+            await source.EditApplicationWidgetMessageAsync(client, isDeleted: true);
         }
         catch (NotFoundException)
         {
@@ -783,10 +901,169 @@ internal sealed partial class GuildMember
             Log.Warning("Application widget message for {MemberId} no longer exists", ID);
         }
 
-        StrangerApplicationEmbed application = Application;
-        await ClearApplicationReferenceAsync(db, application);
+        await source.ClearApplicationReferenceAsync(db, application);
         await db.DeleteAsync(application);
-        Application = null;
+        source.Application = null;
+        if (Application?.ID == application.ID)
+        {
+            Application = null;
+        }
+    }
+
+    /// <summary>
+    ///     Reloads this member under the widget gate and applies a startup reconciliation to the application message
+    ///     <paramref name="messageId"/>. A concurrent rejoin that attached a different widget is left untouched.
+    ///     <paramref name="edit"/> returns <see cref="PanelEditResult.Missing"/> when the Discord message is gone
+    ///     and <see cref="PanelEditResult.Unavailable"/> when the edit must be retried without retiring the application.
+    /// </summary>
+    internal async Task<TrackedWidgetReconcileResult> ReconcileTrackedWidgetAsync(
+        DB db,
+        ulong messageId,
+        TrackedWidgetReconciliation instruction,
+        Func<GuildMember, bool, Task<PanelEditResult>> edit,
+        Func<GuildMember, Task<TrackedWidgetReconciliation?>>? refresh = null,
+        Func<GuildMember, Task<bool>>? confirmDetach = null)
+    {
+        TrackedWidgetReconcileResult result = TrackedWidgetReconcileResult.Superseded;
+        await WithApplicationWidgetGateAsync(async () =>
+        {
+            GuildMember? source = await db.Find<GuildMember>().OneAsync(ID);
+            if (source?.Application is null || source.Application.MessageId != messageId)
+            {
+                return;
+            }
+
+            TrackedWidgetReconciliation step = instruction;
+            if (refresh is not null)
+            {
+                // Read roles after the gate and the reload, immediately before the write.
+                TrackedWidgetReconciliation? refreshed = await refresh(source);
+                if (refreshed is null)
+                {
+                    result = TrackedWidgetReconcileResult.Deferred;
+                    return;
+                }
+
+                step = refreshed.Value;
+            }
+            if (step.TransitionTo is MemberStatus next && source.Status != next)
+            {
+                MemberStatus before = source.Status;
+                // The application message must still be the one this pass observed. A rejoin clears it
+                // and sets Status back to New, which is also a legal source for these transitions.
+                if (!await source.TryTransitionAsync(
+                        db,
+                        next,
+                        step.TransitionFrom,
+                        step.TransitionReason,
+                        extraMatch: filters =>
+                        {
+                            var match = filters.Eq(member => member.Application!.MessageId, messageId);
+                            if (next is MemberStatus.QuestionnaireSubmitted or MemberStatus.Onboarding)
+                            {
+                                // A later role change or a different submission must win over recovery.
+                                match &= filters.Eq(m => m.StatusReason, source.StatusReason)
+                                         & filters.Eq(m => m.StatusChangedAt, source.StatusChangedAt)
+                                         & filters.Eq(m => m.Application!.QuestionnaireSubmittedAt,
+                                             source.Application!.QuestionnaireSubmittedAt);
+                            }
+
+                            return match;
+                        }))
+                {
+                    GuildMember? fresh = await db.Find<GuildMember>().OneAsync(ID);
+                    if (fresh?.Application?.MessageId != messageId)
+                    {
+                        return;
+                    }
+
+                    // A different lifecycle won the race. Leave the panel for the next pass.
+                    if (fresh.Status != before && fresh.Status != next)
+                    {
+                        Log.Warning(
+                            "Status panel reconciliation for {MemberId} skipped: transition to {Status} was rejected",
+                            ID, next);
+                        return;
+                    }
+
+                    source = fresh;
+                    if (source.Status != next)
+                    {
+                        Log.Warning(
+                            "Status panel reconciliation for {MemberId} could not record {Status}; repairing buttons only",
+                            ID, next);
+                        step = step with { TransitionTo = null };
+                    }
+                }
+            }
+
+            if (step.DisableAutoKick && source.Application is not null)
+            {
+                await source.SetAutoKickEnabledAsync(db, false);
+            }
+
+            if (step.Redraw)
+            {
+                bool includeApplicationActions = !step.Detach && source.CanShowApplicationActions && !source.HasLeftGuild;
+                PanelEditResult edited = await edit(source, includeApplicationActions);
+                if (edited == PanelEditResult.Unavailable)
+                {
+                    result = TrackedWidgetReconcileResult.Unavailable;
+                    return;
+                }
+
+                bool activeApplicant = source.CanShowApplicationActions && !source.HasLeftGuild;
+                if (edited == PanelEditResult.Missing && !activeApplicant)
+                {
+                    step = step with { Detach = true };
+                }
+            }
+
+            if (step.Detach && source.Application is not null)
+            {
+                // Admission and this delete share one lock. A removal that started while roles were
+                // being read still owns the application, including the database work below.
+                bool detached = await MemberRemovalFlight.TryRunExclusiveAsync(ID, async () =>
+                {
+                    GuildMember? current = await db.Find<GuildMember>().OneAsync(ID);
+                    if (current?.Application is null || current.Application.MessageId != messageId)
+                    {
+                        return false;
+                    }
+
+                    if (current.CanShowApplicationActions && !current.HasLeftGuild)
+                    {
+                        return false;
+                    }
+
+                    // The edit can outlast the roles that justified retiring the application.
+                    if (confirmDetach is not null && !await confirmDetach(current))
+                    {
+                        return false;
+                    }
+
+                    StrangerApplicationEmbed application = current.Application;
+                    await current.ClearApplicationReferenceAsync(db, application);
+                    await db.DeleteAsync(application);
+                    current.Application = null;
+                    if (Application?.ID == application.ID)
+                    {
+                        Application = null;
+                    }
+
+                    source = current;
+                    return true;
+                });
+                if (!detached)
+                {
+                    result = TrackedWidgetReconcileResult.Deferred;
+                    return;
+                }
+            }
+
+            result = TrackedWidgetReconcileResult.Applied;
+        });
+        return result;
     }
 
     private async Task WithApplicationWidgetGateAsync(Func<Task> work)

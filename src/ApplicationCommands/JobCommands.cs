@@ -34,7 +34,10 @@ public enum ManualJob
     KickStale,
 
     [ChoiceDisplayName("Pending applicant screening")]
-    PendingApplicantScreening
+    PendingApplicantScreening,
+
+    [ChoiceDisplayName("Status panel reconciliation")]
+    StatusPanelReconciliation
 }
 
 [Command("jobs"), Description("Run scheduled maintenance jobs on demand. Administrator only.")]
@@ -55,6 +58,9 @@ internal sealed class JobCommands(IQueue queue, ILogger<JobCommands> logger)
         {
             case ManualJob.PendingApplicantScreening:
                 queue.QueueCancellableInvocable<PendingApplicantScreeningInvokable>();
+                break;
+            case ManualJob.StatusPanelReconciliation:
+                queue.QueueCancellableInvocable<StatusPanelReconciliationInvokable>();
                 break;
             case ManualJob.LurkerReconciliation:
                 queue.QueueCancellableInvocable<LurkerReconciliationInvokable>();

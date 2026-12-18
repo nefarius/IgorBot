@@ -41,6 +41,8 @@ public sealed class DiscordCompositionTests(MongoFixture mongo)
         services.AddSingleton<IOnboardingAutomationExecutor, OnboardingAutomationExecutor>();
         services.AddSingleton<IMemberPromotionService, UnusedPromotionService>();
         services.AddSingleton<IPendingApplicantScreeningService, PendingApplicantScreeningService>();
+        services.AddSingleton<IStatusPanelReconciliationClient, DiscordStatusPanelReconciliationClient>();
+        services.AddSingleton<IStatusPanelReconciliationService, StatusPanelReconciliationService>();
         services.AddSingleton<IMemberRoleClient, DiscordMemberRoleClient>();
         services.AddSingleton<IApplicantSubmissionClient, DiscordApplicantSubmissionClient>();
         services.AddSingleton<IDiscordReadinessService, DiscordReadinessService>();

@@ -131,6 +131,34 @@ public sealed class MemberDeparturePolicyTests
     {
         MemberDeparturePolicy.ConcurrentTerminalStatusGrace.Should().Be(TimeSpan.FromMilliseconds(500));
     }
+
+    [Theory]
+    [InlineData(-1800000, false)]
+    [InlineData(-400, false)]
+    [InlineData(-1, false)]
+    [InlineData(0, true)]
+    [InlineData(400, true)]
+    [InlineData(1800000, true)]
+    [InlineData(null, true)] // Uncached Discord member: JoinedAt is a non-nullable default.
+    public void TargetsCurrentStay_RejectsOnlyKnownEarlierJoins(int? offsetMilliseconds, bool expected)
+    {
+        DateTime currentJoin = new(2026, 6, 2, 12, 0, 0, DateTimeKind.Utc);
+        GuildMember member = new()
+        {
+            GuildId = 1,
+            MemberId = 2,
+            Member = "member",
+            Mention = "@member",
+            DiscordJoinedAt = currentJoin
+        };
+
+        DateTimeOffset departed = offsetMilliseconds is int offset
+            ? new DateTimeOffset(currentJoin).AddMilliseconds(offset)
+            : default;
+        MemberDeparturePolicy.TargetsCurrentStay(member, departed).Should().Be(expected);
+        member.DiscordJoinedAt = null;
+        MemberDeparturePolicy.TargetsCurrentStay(member, departed).Should().BeTrue();
+    }
 }
 
 public sealed class ModerationWidgetSpecTests

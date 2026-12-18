@@ -46,10 +46,20 @@ internal partial class ApplicationWorkflow
             return;
         }
 
-        GuildMember member = memberOrNull;
-
+        GuildMember captured = memberOrNull;
+        DateTimeOffset departedJoin = e.Member.JoinedAt;
+        DateTime observedStay = captured.JoinedAt;
         ObservableBackgroundWork.Run(async cancellationToken =>
         {
+            GuildMember member = (await db.Find<GuildMember>().OneAsync(entityId)) ?? captured;
+            if (member.JoinedAt != observedStay || !MemberDeparturePolicy.TargetsCurrentStay(member, departedJoin))
+            {
+                logger.LogInformation(
+                    "{Member} departure belongs to an earlier stay; leaving the current stay untouched", e.Member);
+                await CleanupPreviousChannelAsync(member);
+                return;
+            }
+
             // Record departure. Only transition to LeftVoluntarily when no more-specific
             // terminal cause (mod kick, ban, auto-kick, honeypot) has already been set.
             // For un-migrated documents (Status == Unknown) the legacy timestamp fields
@@ -63,6 +73,14 @@ internal partial class ApplicationWorkflow
             {
                 await Task.Delay(MemberDeparturePolicy.ConcurrentTerminalStatusGrace, cancellationToken);
                 member = (await db.Find<GuildMember>().OneAsync(entityId)) ?? member;
+                if (member.JoinedAt != observedStay || !MemberDeparturePolicy.TargetsCurrentStay(member, departedJoin))
+                {
+                    logger.LogInformation(
+                        "{Member} rejoined while the departure was waiting; leaving the current stay untouched",
+                        e.Member);
+                    await CleanupPreviousChannelAsync(member);
+                    return;
+                }
             }
 
             MemberStatusEvent? lastEvent = member.StatusHistory.LastOrDefault();
@@ -93,7 +111,8 @@ internal partial class ApplicationWorkflow
                     e.Member, path, member.Status);
 
                 // Conditional: a rejoin or a more specific terminal status written meanwhile must win.
-                if (!await member.TryTransitionAsync(db, MemberStatus.LeftVoluntarily, reason: reason))
+                if (!await member.TryTransitionAsync(db, MemberStatus.LeftVoluntarily, reason: reason,
+                        extraMatch: StayMatch(observedStay)))
                 {
                     logger.LogInformation(
                         "Voluntary-leave transition for {Member} skipped: status changed concurrently", e.Member);
@@ -110,11 +129,20 @@ internal partial class ApplicationWorkflow
                 await member.StampLeftAtAsync(db);
             }
 
-            // Remove newbie channel (only strangers in onboarding have one)
-            NewbieChannel? newbieChannel = member.Channel;
+            await CleanupChannelAsync(member);
 
-            if (newbieChannel is not null)
+            Task CleanupPreviousChannelAsync(GuildMember current) =>
+                MemberDeparturePolicy.CanCleanPreviousChannel(captured, current, departedJoin)
+                    ? CleanupChannelAsync(captured)
+                    : Task.CompletedTask;
+
+            async Task CleanupChannelAsync(GuildMember owner)
             {
+                if (owner.Channel is not { } newbieChannel)
+                {
+                    return;
+                }
+
                 try
                 {
                     DiscordChannel? discordChannel = e.Guild.FindChannel(newbieChannel.ChannelId);
@@ -151,12 +179,12 @@ internal partial class ApplicationWorkflow
                     }
 
                     // The Discord channel is gone (deleted, missing or never cached): drop the DB reference.
-                    await member.DeleteChannel(db);
+                    await owner.DeleteChannel(db);
                 }
                 catch (Exception ex)
                 {
-                    // Keep the DB reference so a later run can retry; never abort the widget cleanup below.
-                    logger.LogError(ex, "Failed to remove temporary channel for {Member}", e.Member);
+                    logger.LogError(ex, "Failed to remove temporary channel {ChannelId} for {Member}",
+                        newbieChannel.ChannelId, e.Member);
                 }
             }
 
@@ -170,9 +198,9 @@ internal partial class ApplicationWorkflow
                     {
                         logger.LogWarning("{Member} left due to moderator action", e.Member);
 
-                        // Refresh the widget so buttons are removed and final state is shown;
-                        // do NOT delete it — mods need to see the panel after the action.
-                        await member.UpdateApplicationWidget(db, sender);
+                        // Keep the Discord panel as the final-status record with no buttons, and drop the
+                        // database link so startup reconciliation does not revisit a finished moderation panel.
+                        await member.DeleteApplicationWidget(db, sender);
                         return;
                     }
 

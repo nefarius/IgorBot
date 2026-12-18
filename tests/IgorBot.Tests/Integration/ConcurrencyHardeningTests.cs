@@ -194,15 +194,27 @@ public sealed class ConcurrencyHardeningTests : IAsyncLifetime
         await _db.SaveAsync(oldChannel);
         await _db.SaveAsync(newChannel);
 
+        DateTime joined = DateTime.UtcNow.AddDays(-1);
+        await _db.Update<GuildMember>().MatchID(member.ID)
+            .Modify(m => m.JoinedAt, joined)
+            .Modify(m => m.DiscordJoinedAt, (DateTime?)joined)
+            .Modify(m => m.Channel, oldChannel).ExecuteAsync();
         GuildMember stale = (await _db.Find<GuildMember>().OneAsync(member.ID))!;
-        await _db.Update<GuildMember>().MatchID(member.ID).Modify(m => m.Channel, oldChannel).ExecuteAsync();
-        stale = (await _db.Find<GuildMember>().OneAsync(member.ID))!;
+        (await member.ReactivateAsync(_db, DateTime.UtcNow)).Should().BeTrue();
+        GuildMember current = (await _db.Find<GuildMember>().OneAsync(member.ID))!;
+        MemberDeparturePolicy.CanCleanPreviousChannel(stale, current, joined).Should().BeTrue();
+        MemberDeparturePolicy.CanCleanPreviousChannel(stale, current, joined.AddMinutes(-1)).Should().BeFalse();
+        MemberDeparturePolicy.CanCleanPreviousChannel(stale, stale, joined).Should().BeFalse();
 
         // A newer channel replaces the old one while the stale snapshot still points at the old one.
         await _db.Update<GuildMember>().MatchID(member.ID).Modify(m => m.Channel, newChannel).ExecuteAsync();
+        current = (await _db.Find<GuildMember>().OneAsync(member.ID))!;
+        MemberDeparturePolicy.CanCleanPreviousChannel(stale, current, joined).Should().BeTrue();
 
         await stale.DeleteChannel(_db);
 
+        (await _db.Find<NewbieChannel>().OneAsync(oldChannel.ID)).Should().BeNull();
+        (await _db.Find<NewbieChannel>().OneAsync(newChannel.ID)).Should().NotBeNull();
         (await _db.Find<GuildMember>().OneAsync(member.ID))!.Channel!.ChannelId.Should().Be(11UL);
     }
 
