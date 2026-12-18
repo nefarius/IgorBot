@@ -592,6 +592,29 @@ internal static class StatusPanelReconciliationPolicy
         GuildMember member, DateTime admittedJoinedAt, MemberStatus marked) =>
         member.JoinedAt == admittedJoinedAt && member.Status == marked;
 
+    /// <summary>
+    ///     Status to restore when Discord rejects a kick or ban. A click that resumes a mark recorded
+    ///     before the process stopped must restore the status that mark was entered from.
+    /// </summary>
+    internal static MemberStatus StatusToRestoreAfterFailedRemoval(GuildMember member, MemberStatus marked)
+    {
+        if (member.Status != marked)
+        {
+            return member.Status;
+        }
+
+        for (int index = member.StatusHistory.Count - 1; index >= 0; index--)
+        {
+            MemberStatusEvent transition = member.StatusHistory[index];
+            if (transition.To == marked && transition.From != marked)
+            {
+                return transition.From;
+            }
+        }
+
+        return marked;
+    }
+
     private static bool IsDeparture(MemberStatus status) =>
         status is MemberStatus.LeftVoluntarily or MemberStatus.KickedByModerator or MemberStatus.KickedExternally
             or MemberStatus.BannedByModerator or MemberStatus.BannedExternally or MemberStatus.BannedByHoneypot
@@ -636,14 +659,73 @@ internal static class StatusPanelReconciliationPolicy
 /// </summary>
 internal static class MemberRemovalFlight
 {
-    private static readonly ConcurrentDictionary<string, int> Counts = new();
+    private static readonly ConcurrentDictionary<string, Slot> Slots = new();
+
+    private sealed class Slot
+    {
+        public readonly SemaphoreSlim Gate = new(1, 1);
+
+        public int Count;
+    }
+
+    private static Slot For(string memberId) => Slots.GetOrAdd(memberId, static _ => new Slot());
 
     public static bool IsInFlight(string memberId) =>
-        Counts.TryGetValue(memberId, out int count) && count > 0;
+        Slots.TryGetValue(memberId, out Slot? slot) && Volatile.Read(ref slot.Count) > 0;
 
-    public static void Enter(string memberId) =>
-        Counts.AddOrUpdate(memberId, 1, static (_, count) => count + 1);
+    public static void Enter(string memberId)
+    {
+        Slot slot = For(memberId);
+        slot.Gate.Wait();
+        try
+        {
+            slot.Count++;
+        }
+        finally
+        {
+            slot.Gate.Release();
+        }
+    }
 
-    public static void Exit(string memberId) =>
-        Counts.AddOrUpdate(memberId, 0, static (_, count) => Math.Max(0, count - 1));
+    public static void Exit(string memberId)
+    {
+        if (!Slots.TryGetValue(memberId, out Slot? slot))
+        {
+            return;
+        }
+
+        slot.Gate.Wait();
+        try
+        {
+            slot.Count = Math.Max(0, slot.Count - 1);
+        }
+        finally
+        {
+            slot.Gate.Release();
+        }
+    }
+
+    /// <summary>
+    ///     Runs <paramref name="commit"/> only while no removal is admitted, holding that exclusion
+    ///     for the whole commit. A kick or ban that arrives during the commit waits until it finishes,
+    ///     and a removal already admitted keeps the application.
+    /// </summary>
+    public static async Task<bool> TryRunExclusiveAsync(string memberId, Func<Task<bool>> commit)
+    {
+        Slot slot = For(memberId);
+        await slot.Gate.WaitAsync();
+        try
+        {
+            if (slot.Count > 0)
+            {
+                return false;
+            }
+
+            return await commit();
+        }
+        finally
+        {
+            slot.Gate.Release();
+        }
+    }
 }

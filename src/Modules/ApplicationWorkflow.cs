@@ -285,7 +285,10 @@ internal partial class ApplicationWorkflow(
 
         // Pre-mark in DB so that the GuildMemberRemoved event that fires immediately
         // after BanAsync sees the correct terminal status even if this process restarts.
-        MemberStatus previousStatus = entry.Status;
+        // A resumed click is already on that mark, so the restore target is the status it replaced.
+        DateTime admittedStay = retainedJoinedAt ?? entry.JoinedAt;
+        MemberStatus previousStatus = StatusPanelReconciliationPolicy.StatusToRestoreAfterFailedRemoval(
+            entry, MemberStatus.BannedByModerator);
         if (!await entry.TryTransitionAsync(db, MemberStatus.BannedByModerator,
                 reason: args.User.ToString(), actorId: args.User.Id,
                 extraMatch: StayMatch(retainedJoinedAt)))
@@ -330,7 +333,7 @@ internal partial class ApplicationWorkflow(
             throw;
         }
 
-        await entry.RespondToInteraction(args, client, db);
+        await FinishRemovalResponseAsync(args, client, entry, admittedStay);
         }
         finally
         {
@@ -358,7 +361,10 @@ internal partial class ApplicationWorkflow(
 
         // Pre-mark in DB so that the GuildMemberRemoved event that fires immediately
         // after RemoveAsync sees the correct terminal status even if this process restarts.
-        MemberStatus previousStatus = entry.Status;
+        // A resumed click is already on that mark, so the restore target is the status it replaced.
+        DateTime admittedStay = retainedJoinedAt ?? entry.JoinedAt;
+        MemberStatus previousStatus = StatusPanelReconciliationPolicy.StatusToRestoreAfterFailedRemoval(
+            entry, MemberStatus.KickedByModerator);
         if (!await entry.TryTransitionAsync(db, MemberStatus.KickedByModerator,
                 reason: args.User.ToString(), actorId: args.User.Id,
                 extraMatch: StayMatch(retainedJoinedAt)))
@@ -403,12 +409,35 @@ internal partial class ApplicationWorkflow(
             throw;
         }
 
-        await entry.RespondToInteraction(args, client, db);
+        await FinishRemovalResponseAsync(args, client, entry, admittedStay);
         }
         finally
         {
             MemberRemovalFlight.Exit(entry.ID);
         }
+    }
+
+    /// <summary>
+    ///     Publishes the removal on the panel that was clicked. A rejoin that lands before this reload
+    ///     keeps its own embed; the old message only loses its buttons.
+    /// </summary>
+    private async Task FinishRemovalResponseAsync(
+        ComponentInteractionCreatedEventArgs args,
+        DiscordClient client,
+        GuildMember entry,
+        DateTime admittedJoinedAt)
+    {
+        GuildMember? current = await db.Find<GuildMember>().OneAsync(entry.ID);
+        if (current is null || current.JoinedAt != admittedJoinedAt)
+        {
+            logger.LogInformation(
+                "Removal of {MemberId} completed after a new stay began; leaving that stay off the old panel",
+                entry.ID);
+            await args.Interaction.EditOriginalResponseAsync(BuildInertWidget(args.Message));
+            return;
+        }
+
+        await entry.RespondToInteraction(args, client, db);
     }
 
     private async Task<bool> RetainedStayStillAdmitsRemovalAsync(

@@ -568,6 +568,40 @@ public sealed class StatusPanelReconciliationTests(MongoFixture mongo) : IAsyncL
     }
 
     [Fact]
+    public async Task MissingPanel_KeepsTheApplicationWhenRemovalStartsDuringTheProbe()
+    {
+        GuildMember member = await SeedAsync(MemberStatus.FullMember, messageId: 91, submitted: true, memberId: 91);
+        FakePanels panels = new()
+        {
+            Roster = { [member.MemberId] = LiveMember.InGuild(MemberRole) },
+            BeforeProbe = memberId =>
+            {
+                if (memberId == member.MemberId)
+                {
+                    MemberRemovalFlight.Enter(member.ID);
+                }
+
+                return Task.CompletedTask;
+            }
+        };
+
+        try
+        {
+            await Service(panels).ReconcileGuildAsync(GuildId);
+            GuildMember loaded = (await _db.Find<GuildMember>().OneAsync(member.ID))!;
+            loaded.Status.Should().Be(MemberStatus.FullMember);
+            loaded.Application.Should().NotBeNull();
+        }
+        finally
+        {
+            if (MemberRemovalFlight.IsInFlight(member.ID))
+            {
+                MemberRemovalFlight.Exit(member.ID);
+            }
+        }
+    }
+
+    [Fact]
     public async Task TrackedEditFailure_RemembersThePanelAfterTheCursorMovesOn()
     {
         GuildMember member = await SeedAsync(MemberStatus.Onboarding, messageId: 15, submitted: false, memberId: 15);
@@ -812,6 +846,8 @@ public sealed class StatusPanelReconciliationTests(MongoFixture mongo) : IAsyncL
 
         public Func<ulong, Task>? BeforeGetPanel { get; set; }
 
+        public Func<ulong, Task>? BeforeProbe { get; set; }
+
         public bool IsGuildAvailable(ulong guildId) => Available;
 
         public Task<IReadOnlyDictionary<ulong, LiveMember>> GetRosterAsync(ulong guildId, CancellationToken ct) =>
@@ -827,19 +863,24 @@ public sealed class StatusPanelReconciliationTests(MongoFixture mongo) : IAsyncL
             return Task.FromResult(Absent.TryGetValue(memberId, out LiveMember live) ? live : LiveMember.NotInGuild());
         }
 
-        public Task<LiveMember> ProbeMemberAsync(ulong guildId, ulong memberId, CancellationToken ct)
+        public async Task<LiveMember> ProbeMemberAsync(ulong guildId, ulong memberId, CancellationToken ct)
         {
+            if (BeforeProbe is not null)
+            {
+                await BeforeProbe(memberId);
+            }
+
             if (Probe.TryGetValue(memberId, out LiveMember probed))
             {
-                return Task.FromResult(probed);
+                return probed;
             }
 
             if (Roster.TryGetValue(memberId, out LiveMember live))
             {
-                return Task.FromResult(live);
+                return live;
             }
 
-            return ConfirmAbsentMemberAsync(guildId, memberId, ct);
+            return await ConfirmAbsentMemberAsync(guildId, memberId, ct);
         }
 
         public async Task<PanelFetch> GetPanelAsync(ulong guildId, ulong channelId, ulong messageId, CancellationToken ct)

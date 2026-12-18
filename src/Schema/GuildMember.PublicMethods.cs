@@ -3,10 +3,11 @@ using DSharpPlus.Entities;
 using DSharpPlus.Exceptions;
 using DSharpPlus.EventArgs;
 
+using IgorBot.Services;
+using IgorBot.Util;
+
 using MongoDB.Driver;
 using MongoDB.Entities;
-
-using IgorBot.Util;
 
 using Serilog;
 
@@ -904,13 +905,37 @@ internal sealed partial class GuildMember
 
             if (step.Detach && source.Application is not null)
             {
-                StrangerApplicationEmbed application = source.Application;
-                await source.ClearApplicationReferenceAsync(db, application);
-                await db.DeleteAsync(application);
-                source.Application = null;
-                if (Application?.ID == application.ID)
+                // Admission and this delete share one lock. A removal that started while roles were
+                // being read still owns the application, including the database work below.
+                bool detached = await MemberRemovalFlight.TryRunExclusiveAsync(ID, async () =>
                 {
-                    Application = null;
+                    GuildMember? current = await db.Find<GuildMember>().OneAsync(ID);
+                    if (current?.Application is null || current.Application.MessageId != messageId)
+                    {
+                        return false;
+                    }
+
+                    if (current.CanShowApplicationActions && !current.HasLeftGuild)
+                    {
+                        return false;
+                    }
+
+                    StrangerApplicationEmbed application = current.Application;
+                    await current.ClearApplicationReferenceAsync(db, application);
+                    await db.DeleteAsync(application);
+                    current.Application = null;
+                    if (Application?.ID == application.ID)
+                    {
+                        Application = null;
+                    }
+
+                    source = current;
+                    return true;
+                });
+                if (!detached)
+                {
+                    result = TrackedWidgetReconcileResult.Deferred;
+                    return;
                 }
             }
 

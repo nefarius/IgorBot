@@ -211,6 +211,11 @@ internal sealed class StatusPanelReconciliationService(
                     // A missing message is not proof the promotion finished. Re-read roles under the
                     // gate and keep the application while Discord still contradicts the stored status.
                     LiveMember probed = await client.ProbeMemberAsync(config.GuildId, fresh.MemberId, ct);
+                    if (MemberRemovalFlight.IsInFlight(fresh.ID))
+                    {
+                        return null;
+                    }
+
                     if (probed.Membership == LiveMembership.Unknown ||
                         (StatusPanelReconciliationPolicy.IsUnconfirmedRemoval(fresh.Status) &&
                          probed.Membership != LiveMembership.NotInGuild) ||
@@ -305,6 +310,11 @@ internal sealed class StatusPanelReconciliationService(
             async fresh =>
             {
                 LiveMember probed = await client.ProbeMemberAsync(config.GuildId, fresh.MemberId, ct);
+                if (MemberRemovalFlight.IsInFlight(fresh.ID))
+                {
+                    return null;
+                }
+
                 PanelReconciliationDecision again = StatusPanelReconciliationPolicy.DecideTracked(
                     fresh, fetch.Panel, probed, config.StrangerRoleId, config.MemberRoleId);
                 if (again.Disposition == PanelDisposition.ReplaceButtons)

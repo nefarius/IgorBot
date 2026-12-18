@@ -405,6 +405,66 @@ public sealed class StatusPanelReconciliationPolicyTests
     }
 
     [Fact]
+    public async Task MemberRemovalFlight_KeepsTheCommitWaitingUntilTheRemovalAdmits()
+    {
+        const string memberId = "flight-detach-commit";
+        bool ran = false;
+        MemberRemovalFlight.Enter(memberId);
+        bool blocked = await MemberRemovalFlight.TryRunExclusiveAsync(memberId, () =>
+        {
+            ran = true;
+            return Task.FromResult(true);
+        });
+        blocked.Should().BeFalse();
+        ran.Should().BeFalse();
+        MemberRemovalFlight.Exit(memberId);
+
+        TaskCompletionSource started = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task<bool> commit = MemberRemovalFlight.TryRunExclusiveAsync(memberId, async () =>
+        {
+            started.TrySetResult();
+            await release.Task;
+            ran = true;
+            return true;
+        });
+        await started.Task;
+        Task enter = Task.Run(() => MemberRemovalFlight.Enter(memberId));
+        try
+        {
+            await Task.Delay(100);
+            enter.IsCompleted.Should().BeFalse();
+        }
+        finally
+        {
+            release.TrySetResult();
+        }
+
+        (await commit).Should().BeTrue();
+        await enter;
+        MemberRemovalFlight.IsInFlight(memberId).Should().BeTrue();
+        MemberRemovalFlight.Exit(memberId);
+        ran.Should().BeTrue();
+    }
+
+    [Fact]
+    public void FailedRemoval_RestoresTheStatusTheMarkReplaced()
+    {
+        GuildMember resumed = Member(MemberStatus.KickedByModerator);
+        resumed.StatusHistory.Add(new MemberStatusEvent
+        {
+            From = MemberStatus.FullMember,
+            To = MemberStatus.KickedByModerator
+        });
+        StatusPanelReconciliationPolicy.StatusToRestoreAfterFailedRemoval(resumed, MemberStatus.KickedByModerator)
+            .Should().Be(MemberStatus.FullMember);
+
+        GuildMember fresh = Member(MemberStatus.FullMember);
+        StatusPanelReconciliationPolicy.StatusToRestoreAfterFailedRemoval(fresh, MemberStatus.KickedByModerator)
+            .Should().Be(MemberStatus.FullMember);
+    }
+
+    [Fact]
     public void PanelFromAnEarlierJoin_DoesNotBelongToTheCurrentMembership()
     {
         DateTime joined = DateTime.UtcNow;
