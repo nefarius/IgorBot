@@ -505,6 +505,12 @@ internal sealed class StatusPanelReconciliationService(
 
         if (!StatusPanelReconciliationPolicy.TryIdentify(message, out StatusPanelIdentity identity))
         {
+            if (StatusPanelReconciliationPolicy.MayStillGainButtons(message))
+            {
+                watch.Add(message.MessageId);
+                return HistoryOutcome.Retry;
+            }
+
             watch.Remove(message.MessageId);
             return HistoryOutcome.Done;
         }

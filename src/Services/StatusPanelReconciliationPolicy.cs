@@ -315,6 +315,16 @@ internal static class StatusPanelReconciliationPolicy
             return Retry();
         }
 
+        // A kick or ban records its status before Discord accepts it. If the process stops in
+        // between, the member is still here and the same button has to be able to finish the removal.
+        if (live.Membership == LiveMembership.InGuild &&
+            member is { Application: null } &&
+            !PanelPredatesJoin(panel, member) &&
+            UnfinishedRemovalAction(member.Status) is string unfinished)
+        {
+            return ButtonsOrSkip(panel, KeepMemberActions(panel, member.ID, unfinished));
+        }
+
         bool notInGuild = live.Membership == LiveMembership.NotInGuild;
         bool predatesJoin = member is not null &&
                             (member.Application is not null || PanelPredatesJoin(panel, member));
@@ -403,7 +413,15 @@ internal static class StatusPanelReconciliationPolicy
             PanelDisposition.ReplaceButtons, null, null, null, false, false, buttons);
     }
 
-    private static IReadOnlyList<IReadOnlyList<ModerationButton>> KeepMemberActions(StatusPanelView panel, string memberId)
+    private static string? UnfinishedRemovalAction(MemberStatus status) => status switch
+    {
+        MemberStatus.KickedByModerator => GuildMember.StrangerCommandKick,
+        MemberStatus.BannedByModerator => GuildMember.StrangerCommandBan,
+        _ => null
+    };
+
+    private static IReadOnlyList<IReadOnlyList<ModerationButton>> KeepMemberActions(
+        StatusPanelView panel, string memberId, string? onlyAction = null)
     {
         List<ModerationButton> kept = [];
         foreach (StatusPanelButtonView button in panel.Buttons.SelectMany(row => row))
@@ -411,6 +429,11 @@ internal static class StatusPanelReconciliationPolicy
             if (!ComponentInteractionParser.TryParse(button.CustomId, out ComponentInteractionRoute route) ||
                 !string.Equals(route.Category, "strangers", StringComparison.Ordinal) ||
                 !string.Equals(route.DatabaseId, memberId, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            if (onlyAction is not null && route.Action != onlyAction)
             {
                 continue;
             }
@@ -484,11 +507,44 @@ internal static class StatusPanelReconciliationPolicy
 
     /// <summary>
     ///     A detached kick or ban may start only while the clicked panel still belongs to this stay.
+    ///     <paramref name="marked"/> is also allowed, so a pre-marked removal can be sent after a restart.
     /// </summary>
-    internal static bool RetainedRemovalMayStart(GuildMember member, DateTime admittedJoinedAt) =>
+    internal static bool RetainedRemovalMayStart(
+        GuildMember member, DateTime admittedJoinedAt, MemberStatus marked) =>
         member.Application is null &&
         member.JoinedAt == admittedJoinedAt &&
-        member.Status is MemberStatus.FullMember or MemberStatus.StrangerRoleRemoved;
+        (member.Status is MemberStatus.FullMember or MemberStatus.StrangerRoleRemoved ||
+         member.Status == marked);
+
+    /// <summary>
+    ///     Kick and ban without an application are only for a detached panel from the current stay,
+    ///     including one whose removal was pre-marked and then never sent.
+    /// </summary>
+    internal static bool IsRetainedMemberAction(
+        bool hasApplication, string action, MemberStatus status, bool panelPredatesJoin)
+    {
+        if (hasApplication || panelPredatesJoin ||
+            action is not (GuildMember.StrangerCommandKick or GuildMember.StrangerCommandBan))
+        {
+            return false;
+        }
+
+        if (status is MemberStatus.FullMember or MemberStatus.StrangerRoleRemoved)
+        {
+            return true;
+        }
+
+        return action == GuildMember.StrangerCommandKick && status == MemberStatus.KickedByModerator ||
+               action == GuildMember.StrangerCommandBan && status == MemberStatus.BannedByModerator;
+    }
+
+    /// <summary>
+    ///     A bot embed with no buttons may still be receiving its controls. Remember it until that window closes.
+    /// </summary>
+    internal static bool MayStillGainButtons(StatusPanelView panel) =>
+        panel.AuthoredByBot &&
+        !HasButtons(panel) &&
+        panel.CreatedAt > DateTimeOffset.UtcNow - UnpublishedPanelGrace;
 
     /// <summary>
     ///     The pre-marked removal still belongs to the stay that admitted the click.

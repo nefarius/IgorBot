@@ -516,6 +516,28 @@ public sealed class StatusPanelReconciliationTests(MongoFixture mongo) : IAsyncL
     }
 
     [Fact]
+    public async Task HistoryScan_WatchesAButtonlessEmbedThatIsStillBeingPublished()
+    {
+        DateTimeOffset settled = DateTimeOffset.UtcNow -
+                                 StatusPanelReconciliationPolicy.UnpublishedPanelGrace - TimeSpan.FromSeconds(1);
+        FakePanels panels = new()
+        {
+            Messages =
+            [
+                new StatusPanelView(14, true, settled, null, null, []),
+                new StatusPanelView(15, true, DateTimeOffset.UtcNow, null, null, [])
+            ]
+        };
+
+        await Service(panels).ReconcileGuildAsync(GuildId);
+
+        StatusPanelReconciliationState state =
+            (await _db.Find<StatusPanelReconciliationState>().OneAsync($"{GuildId}-{ChannelId}"))!;
+        state.HighWaterMessageId.Should().Be(15);
+        state.WatchMessageIds.Should().Contain(15UL).And.NotContain(14UL);
+    }
+
+    [Fact]
     public async Task RetainedKick_DoesNotMarkARejoinedStay()
     {
         GuildMember member = await SeedAsync(MemberStatus.FullMember, messageId: null, submitted: false, memberId: 70);

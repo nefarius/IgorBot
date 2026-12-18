@@ -275,9 +275,11 @@ public sealed class StatusPanelReconciliationPolicyTests
         GuildMember member = Member(MemberStatus.FullMember);
         member.JoinedAt = joined;
 
-        StatusPanelReconciliationPolicy.RetainedRemovalMayStart(member, joined).Should().BeTrue();
+        StatusPanelReconciliationPolicy.RetainedRemovalMayStart(member, joined, MemberStatus.KickedByModerator)
+            .Should().BeTrue();
         member.JoinedAt = joined.AddMinutes(1);
-        StatusPanelReconciliationPolicy.RetainedRemovalMayStart(member, joined).Should().BeFalse();
+        StatusPanelReconciliationPolicy.RetainedRemovalMayStart(member, joined, MemberStatus.KickedByModerator)
+            .Should().BeFalse();
 
         member.JoinedAt = joined;
         member.Status = MemberStatus.KickedByModerator;
@@ -287,6 +289,52 @@ public sealed class StatusPanelReconciliationPolicyTests
         member.Status = MemberStatus.New;
         StatusPanelReconciliationPolicy.RetainedRemovalMayFinish(member, joined, MemberStatus.KickedByModerator)
             .Should().BeFalse();
+
+        member.JoinedAt = joined;
+        member.Status = MemberStatus.KickedByModerator;
+        StatusPanelReconciliationPolicy.RetainedRemovalMayStart(member, joined, MemberStatus.KickedByModerator)
+            .Should().BeTrue();
+        StatusPanelReconciliationPolicy.IsRetainedMemberAction(
+            hasApplication: false, GuildMember.StrangerCommandKick, MemberStatus.KickedByModerator, panelPredatesJoin: false)
+            .Should().BeTrue();
+        StatusPanelReconciliationPolicy.IsRetainedMemberAction(
+            hasApplication: true, GuildMember.StrangerCommandKick, MemberStatus.FullMember, panelPredatesJoin: false)
+            .Should().BeFalse();
+        StatusPanelReconciliationPolicy.IsRetainedMemberAction(
+            hasApplication: false, GuildMember.StrangerCommandBan, MemberStatus.KickedByModerator, panelPredatesJoin: false)
+            .Should().BeFalse();
+    }
+
+    [Fact]
+    public void DecideDetached_UnfinishedKick_KeepsTheButtonWhileTheMemberIsPresent()
+    {
+        GuildMember member = Member(MemberStatus.KickedByModerator);
+        StatusPanelView panel = Panel(member.ID, nameof(MemberStatus.KickedByModerator),
+            Button(member.ID, GuildMember.StrangerCommandKick, "Kick"),
+            Button(member.ID, GuildMember.StrangerCommandBan, "Ban"));
+
+        PanelReconciliationDecision present =
+            StatusPanelReconciliationPolicy.DecideDetached(member, panel, LiveMember.InGuild());
+        present.Buttons.SelectMany(row => row).Select(button => button.Label).Should().Equal("Kick");
+
+        StatusPanelReconciliationPolicy.DecideDetached(member, panel, LiveMember.NotInGuild())
+            .Buttons.Should().BeEmpty();
+    }
+
+    [Fact]
+    public void ButtonlessEmbed_IsRememberedOnlyWhileItCanStillGainButtons()
+    {
+        StatusPanelView fresh = new(2, true, DateTimeOffset.UtcNow, null, null, []);
+        StatusPanelView settled = fresh with
+        {
+            CreatedAt = DateTimeOffset.UtcNow - StatusPanelReconciliationPolicy.UnpublishedPanelGrace - TimeSpan.FromSeconds(1)
+        };
+        StatusPanelView withButtons = Panel("10-20", nameof(MemberStatus.Onboarding),
+            Button("10-20", GuildMember.StrangerCommandKick, "Kick"));
+
+        StatusPanelReconciliationPolicy.MayStillGainButtons(fresh).Should().BeTrue();
+        StatusPanelReconciliationPolicy.MayStillGainButtons(settled).Should().BeFalse();
+        StatusPanelReconciliationPolicy.MayStillGainButtons(withButtons).Should().BeFalse();
     }
 
     [Fact]

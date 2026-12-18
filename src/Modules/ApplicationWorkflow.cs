@@ -90,14 +90,17 @@ internal partial class ApplicationWorkflow(
                         StrangerApplicationEmbed? application = dbMember.Application;
 
                         // Kick and ban on a detached panel name the member document. They stay usable for a
-                        // full member or someone whose stranger role was removed. A rejoin clears the
-                        // application and returns the member to New, and those old buttons must not apply.
+                        // full member, someone whose stranger role was removed, or a removal that was
+                        // recorded and never sent. A linked application uses the normal path. A rejoin
+                        // clears the application and returns the member to New, and those old buttons
+                        // must not apply.
                         DateTime admittedJoinedAt = dbMember.JoinedAt;
-                        bool retainedMemberAction =
-                            route.Action is GuildMember.StrangerCommandKick or GuildMember.StrangerCommandBan &&
-                            dbMember.Status is MemberStatus.FullMember or MemberStatus.StrangerRoleRemoved &&
-                            !StatusPanelReconciliationPolicy.PanelPredatesCurrentMembership(
-                                args.Message.Timestamp, admittedJoinedAt);
+                        bool retainedMemberAction = StatusPanelReconciliationPolicy.IsRetainedMemberAction(
+                            application is not null,
+                            route.Action,
+                            dbMember.Status,
+                            StatusPanelReconciliationPolicy.PanelPredatesCurrentMembership(
+                                args.Message.Timestamp, admittedJoinedAt));
                         if (application is null && !retainedMemberAction)
                         {
                             logger.LogError("DB Entry with {Id} not found", route.DatabaseId);
@@ -194,7 +197,8 @@ internal partial class ApplicationWorkflow(
         logger.LogInformation("{User} initiating ban of {Member} (current status {Status})",
             args.User, member, entry.Status);
 
-        if (retainedJoinedAt is DateTime joinedAt && !await RetainedStayStillAdmitsRemovalAsync(entry, joinedAt))
+        if (retainedJoinedAt is DateTime joinedAt &&
+            !await RetainedStayStillAdmitsRemovalAsync(entry, joinedAt, MemberStatus.BannedByModerator))
         {
             await RejectStaleRetainedPanelAsync(args);
             return;
@@ -258,7 +262,8 @@ internal partial class ApplicationWorkflow(
         logger.LogInformation("{User} initiating kick of {Member} (current status {Status})",
             args.User, member, entry.Status);
 
-        if (retainedJoinedAt is DateTime joinedAt && !await RetainedStayStillAdmitsRemovalAsync(entry, joinedAt))
+        if (retainedJoinedAt is DateTime joinedAt &&
+            !await RetainedStayStillAdmitsRemovalAsync(entry, joinedAt, MemberStatus.KickedByModerator))
         {
             await RejectStaleRetainedPanelAsync(args);
             return;
@@ -314,11 +319,12 @@ internal partial class ApplicationWorkflow(
         await entry.RespondToInteraction(args, client, db);
     }
 
-    private async Task<bool> RetainedStayStillAdmitsRemovalAsync(GuildMember entry, DateTime admittedJoinedAt)
+    private async Task<bool> RetainedStayStillAdmitsRemovalAsync(
+        GuildMember entry, DateTime admittedJoinedAt, MemberStatus marked)
     {
         GuildMember? current = await db.Find<GuildMember>().OneAsync(entry.ID);
         return current is not null &&
-               StatusPanelReconciliationPolicy.RetainedRemovalMayStart(current, admittedJoinedAt);
+               StatusPanelReconciliationPolicy.RetainedRemovalMayStart(current, admittedJoinedAt, marked);
     }
 
     private async Task<bool> RetainedStayStillMarkedAsync(
