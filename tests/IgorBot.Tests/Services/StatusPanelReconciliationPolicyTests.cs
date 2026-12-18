@@ -257,6 +257,36 @@ public sealed class StatusPanelReconciliationPolicyTests
         StatusPanelReconciliationPolicy.DecideTracked(
                 member, panel, LiveMember.InGuild(StrangerRole), StrangerRole, MemberRole)
             .Disposition.Should().Be(PanelDisposition.Retry);
+
+        StatusPanelReconciliationPolicy.DecideTracked(
+                member, panel, LiveMember.InGuild(), StrangerRole, MemberRole)
+            .Disposition.Should().Be(PanelDisposition.Retry);
+
+        PanelReconciliationDecision completed = StatusPanelReconciliationPolicy.DecideTracked(
+            member, panel, LiveMember.InGuild(MemberRole), StrangerRole, MemberRole);
+        completed.Detach.Should().BeTrue();
+        completed.Disposition.Should().Be(PanelDisposition.RedrawTracked);
+    }
+
+    [Fact]
+    public void RetainedRemoval_StopsWhenTheStayChanges()
+    {
+        DateTime joined = DateTime.UtcNow;
+        GuildMember member = Member(MemberStatus.FullMember);
+        member.JoinedAt = joined;
+
+        StatusPanelReconciliationPolicy.RetainedRemovalMayStart(member, joined).Should().BeTrue();
+        member.JoinedAt = joined.AddMinutes(1);
+        StatusPanelReconciliationPolicy.RetainedRemovalMayStart(member, joined).Should().BeFalse();
+
+        member.JoinedAt = joined;
+        member.Status = MemberStatus.KickedByModerator;
+        StatusPanelReconciliationPolicy.RetainedRemovalMayFinish(member, joined, MemberStatus.KickedByModerator)
+            .Should().BeTrue();
+        member.JoinedAt = joined.AddMinutes(1);
+        member.Status = MemberStatus.New;
+        StatusPanelReconciliationPolicy.RetainedRemovalMayFinish(member, joined, MemberStatus.KickedByModerator)
+            .Should().BeFalse();
     }
 
     [Fact]

@@ -260,9 +260,7 @@ internal static class StatusPanelReconciliationPolicy
             detach = false;
             includeApplicationActions = true;
         }
-        else if (inGuild && rolesConfigured &&
-                 member.Status is MemberStatus.FullMember or MemberStatus.StrangerRoleRemoved &&
-                 live.HasRole(strangerRoleId) && !live.HasRole(memberRoleId))
+        else if (KeepsApplicationUntilRolesSettle(member, live, strangerRoleId, memberRoleId))
         {
             // Status was recorded, then the panel edit failed and the member role was taken away.
             // The application is still the applicant's record, so do not retire it on the retry.
@@ -457,6 +455,47 @@ internal static class StatusPanelReconciliationPolicy
     internal static bool IsUnconfirmedRemoval(MemberStatus status) =>
         status is MemberStatus.AutoKicked or MemberStatus.KickedByModerator
             or MemberStatus.BannedByModerator or MemberStatus.BannedByHoneypot;
+
+    /// <summary>
+    ///     A promotion or stranger-role removal was stored, then Discord no longer shows the role that
+    ///     completed it. The linked application is still the applicant's record until that settles.
+    /// </summary>
+    internal static bool KeepsApplicationUntilRolesSettle(
+        GuildMember member,
+        LiveMember live,
+        ulong strangerRoleId,
+        ulong memberRoleId)
+    {
+        if (live.Membership != LiveMembership.InGuild ||
+            strangerRoleId == 0 || memberRoleId == 0 || strangerRoleId == memberRoleId)
+        {
+            return false;
+        }
+
+        if (member.Status == MemberStatus.FullMember && !live.HasRole(memberRoleId))
+        {
+            return true;
+        }
+
+        return member.Status == MemberStatus.StrangerRoleRemoved &&
+               live.HasRole(strangerRoleId) &&
+               !live.HasRole(memberRoleId);
+    }
+
+    /// <summary>
+    ///     A detached kick or ban may start only while the clicked panel still belongs to this stay.
+    /// </summary>
+    internal static bool RetainedRemovalMayStart(GuildMember member, DateTime admittedJoinedAt) =>
+        member.Application is null &&
+        member.JoinedAt == admittedJoinedAt &&
+        member.Status is MemberStatus.FullMember or MemberStatus.StrangerRoleRemoved;
+
+    /// <summary>
+    ///     The pre-marked removal still belongs to the stay that admitted the click.
+    /// </summary>
+    internal static bool RetainedRemovalMayFinish(
+        GuildMember member, DateTime admittedJoinedAt, MemberStatus marked) =>
+        member.JoinedAt == admittedJoinedAt && member.Status == marked;
 
     private static bool IsDeparture(MemberStatus status) =>
         status is MemberStatus.LeftVoluntarily or MemberStatus.KickedByModerator or MemberStatus.KickedExternally

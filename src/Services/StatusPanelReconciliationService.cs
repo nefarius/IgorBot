@@ -139,8 +139,10 @@ internal sealed class StatusPanelReconciliationService(
             }
             catch (Exception ex)
             {
-                // Keep the database link so the next run retries, and don't let this message stall history.
+                // The application link may already have been cleared. Remember the message so a later
+                // run can revisit it after history moves the cursor past it.
                 handled.Add(messageId);
+                watch.Add(messageId);
                 logger.LogError(ex, "Failed to reconcile tracked status panel for {MemberId}", member.ID);
             }
         }
@@ -194,7 +196,28 @@ internal sealed class StatusPanelReconciliationService(
                 db,
                 application.MessageId,
                 new TrackedWidgetReconciliation(null, null, null, false, false, true),
-                (_, _) => Task.FromResult(PanelEditResult.Missing));
+                (_, _) => Task.FromResult(PanelEditResult.Missing),
+                async fresh =>
+                {
+                    // A missing message is not proof the promotion finished. Re-read roles under the
+                    // gate and keep the application while Discord still contradicts the stored status.
+                    LiveMember probed = await client.ProbeMemberAsync(config.GuildId, fresh.MemberId, ct);
+                    if (probed.Membership == LiveMembership.Unknown ||
+                        StatusPanelReconciliationPolicy.KeepsApplicationUntilRolesSettle(
+                            fresh, probed, config.StrangerRoleId, config.MemberRoleId))
+                    {
+                        return null;
+                    }
+
+                    return new TrackedWidgetReconciliation(null, null, null, false, false, true);
+                });
+            if (detached == TrackedWidgetReconcileResult.Deferred)
+            {
+                logger.LogInformation(
+                    "Status panel {MessageId} for {MemberId} is missing while the application is still needed; keeping it",
+                    application.MessageId, member.ID);
+            }
+
             if (detached == TrackedWidgetReconcileResult.Applied)
             {
                 logger.LogInformation(
@@ -332,8 +355,22 @@ internal sealed class StatusPanelReconciliationService(
                 continue;
             }
 
-            PanelFetch fetch = await client.GetPanelAsync(
-                config.GuildId, config.StrangerStatusChannelId, messageId, ct);
+            PanelFetch fetch;
+            try
+            {
+                fetch = await client.GetPanelAsync(
+                    config.GuildId, config.StrangerStatusChannelId, messageId, ct);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                // Leave the id on the watch list. A failed read must not abort the rest of the guild.
+                logger.LogError(ex, "Failed to read watched status panel {MessageId}", messageId);
+                continue;
+            }
             if (fetch.Kind == PanelFetchKind.Unavailable)
             {
                 continue;

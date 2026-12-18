@@ -469,6 +469,72 @@ public sealed class StatusPanelReconciliationTests(MongoFixture mongo) : IAsyncL
     }
 
     [Fact]
+    public async Task MissingPanel_KeepsAPromotionWhoseRolesNoLongerMatch()
+    {
+        GuildMember strangerOnly = await SeedAsync(MemberStatus.FullMember, messageId: 83, submitted: true, memberId: 83);
+        GuildMember neitherRole = await SeedAsync(MemberStatus.FullMember, messageId: 84, submitted: true, memberId: 84);
+        GuildMember completed = await SeedAsync(MemberStatus.FullMember, messageId: 85, submitted: true, memberId: 85);
+        FakePanels panels = new()
+        {
+            Roster =
+            {
+                [strangerOnly.MemberId] = LiveMember.InGuild(StrangerRole),
+                [neitherRole.MemberId] = LiveMember.InGuild(),
+                [completed.MemberId] = LiveMember.InGuild(MemberRole)
+            }
+        };
+
+        await Service(panels).ReconcileGuildAsync(GuildId);
+
+        (await _db.Find<GuildMember>().OneAsync(strangerOnly.ID))!.Application.Should().NotBeNull();
+        (await _db.Find<GuildMember>().OneAsync(neitherRole.ID))!.Application.Should().NotBeNull();
+        (await _db.Find<GuildMember>().OneAsync(completed.ID))!.Application.Should().BeNull();
+    }
+
+    [Fact]
+    public async Task TrackedEditFailure_RemembersThePanelAfterTheCursorMovesOn()
+    {
+        GuildMember member = await SeedAsync(MemberStatus.Onboarding, messageId: 15, submitted: false, memberId: 15);
+        FakePanels panels = new()
+        {
+            ThrowTracked = { member.ID },
+            Roster = { [member.MemberId] = LiveMember.InGuild(StrangerRole) },
+            Messages =
+            [
+                View(15, member.ID, nameof(MemberStatus.Onboarding),
+                    Button(member.ID, GuildMember.StrangerCommandKick, "Kick"))
+            ]
+        };
+
+        await Service(panels).ReconcileGuildAsync(GuildId);
+
+        (await _db.Find<GuildMember>().OneAsync(member.ID))!.Application.Should().NotBeNull();
+        StatusPanelReconciliationState state =
+            (await _db.Find<StatusPanelReconciliationState>().OneAsync($"{GuildId}-{ChannelId}"))!;
+        state.HighWaterMessageId.Should().Be(15);
+        state.WatchMessageIds.Should().Contain(15UL);
+    }
+
+    [Fact]
+    public async Task RetainedKick_DoesNotMarkARejoinedStay()
+    {
+        GuildMember member = await SeedAsync(MemberStatus.FullMember, messageId: null, submitted: false, memberId: 70);
+        DateTime previousJoin = member.JoinedAt;
+        (await member.ReactivateAsync(_db)).Should().BeTrue();
+
+        bool marked = await member.TryTransitionAsync(
+            _db,
+            MemberStatus.KickedByModerator,
+            reason: "stale panel",
+            extraMatch: filters => filters.Eq(m => m.JoinedAt, previousJoin));
+
+        marked.Should().BeFalse();
+        GuildMember rejoined = (await _db.Find<GuildMember>().OneAsync(member.ID))!;
+        rejoined.Status.Should().Be(MemberStatus.New);
+        rejoined.JoinedAt.Should().NotBe(previousJoin);
+    }
+
+    [Fact]
     public async Task StatusTransition_RequiresTheObservedApplicationMessage()
     {
         GuildMember member = await SeedAsync(MemberStatus.Onboarding, messageId: 90, submitted: false);
@@ -591,6 +657,8 @@ public sealed class StatusPanelReconciliationTests(MongoFixture mongo) : IAsyncL
 
         public HashSet<string> MissingTracked { get; } = [];
 
+        public HashSet<string> ThrowTracked { get; } = [];
+
         public int UnavailablePreserve { get; set; }
 
         public HashSet<ulong> StuckPreserve { get; } = [];
@@ -671,6 +739,11 @@ public sealed class StatusPanelReconciliationTests(MongoFixture mongo) : IAsyncL
 
         public Task<PanelEditResult> EditTrackedAsync(GuildMember member, bool includeApplicationActions, CancellationToken ct)
         {
+            if (ThrowTracked.Contains(member.ID))
+            {
+                throw new InvalidOperationException("tracked edit failed");
+            }
+
             if (UnavailableTracked.Contains(member.ID))
             {
                 return Task.FromResult(PanelEditResult.Unavailable);
