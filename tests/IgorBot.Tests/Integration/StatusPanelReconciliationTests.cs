@@ -538,6 +538,39 @@ public sealed class StatusPanelReconciliationTests(MongoFixture mongo) : IAsyncL
     }
 
     [Fact]
+    public async Task HistoryScan_LeavesTheButtonDisabledWhileTheRemovalIsStillRunning()
+    {
+        GuildMember member = await SeedAsync(MemberStatus.KickedByModerator, messageId: null, submitted: false, memberId: 71);
+        FakePanels panels = new()
+        {
+            Roster = { [member.MemberId] = LiveMember.InGuild() },
+            Messages =
+            [
+                View(71, member.ID, nameof(MemberStatus.KickedByModerator),
+                    Button(member.ID, GuildMember.StrangerCommandKick, "Kick", disabled: true),
+                    Button(member.ID, GuildMember.StrangerCommandBan, "Ban", disabled: true))
+            ]
+        };
+
+        MemberRemovalFlight.Enter(member.ID);
+        try
+        {
+            await Service(panels).ReconcileGuildAsync(GuildId);
+            panels.PreservedEdits.Should().BeEmpty();
+            StatusPanelReconciliationState state =
+                (await _db.Find<StatusPanelReconciliationState>().OneAsync($"{GuildId}-{ChannelId}"))!;
+            state.WatchMessageIds.Should().Contain(71UL);
+        }
+        finally
+        {
+            MemberRemovalFlight.Exit(member.ID);
+        }
+
+        await Service(panels).ReconcileGuildAsync(GuildId);
+        panels.PreservedEdits.Should().ContainSingle().Which.MessageId.Should().Be(71);
+    }
+
+    [Fact]
     public async Task RetainedKick_DoesNotMarkARejoinedStay()
     {
         GuildMember member = await SeedAsync(MemberStatus.FullMember, messageId: null, submitted: false, memberId: 70);

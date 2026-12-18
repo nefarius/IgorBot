@@ -525,6 +525,15 @@ internal sealed class StatusPanelReconciliationService(
                 return HistoryOutcome.Done;
             }
 
+            if (member is not null && MemberRemovalFlight.IsInFlight(member.ID))
+            {
+                watch.Add(message.MessageId);
+                logger.LogInformation(
+                    "Deferring historical status panel {MessageId}: removal for {MemberId} is still in flight",
+                    message.MessageId, member.ID);
+                return HistoryOutcome.Retry;
+            }
+
             LiveMember live = member is null
                 ? LiveMember.NotInGuild()
                 : await ResolveLiveAsync(config.GuildId, member.MemberId, roster, ct);

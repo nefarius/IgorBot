@@ -194,6 +194,9 @@ internal partial class ApplicationWorkflow(
         DiscordMember member,
         DateTime? retainedJoinedAt)
     {
+        MemberRemovalFlight.Enter(entry.ID);
+        try
+        {
         logger.LogInformation("{User} initiating ban of {Member} (current status {Status})",
             args.User, member, entry.Status);
 
@@ -252,6 +255,11 @@ internal partial class ApplicationWorkflow(
         }
 
         await entry.RespondToInteraction(args, client, db);
+        }
+        finally
+        {
+            MemberRemovalFlight.Exit(entry.ID);
+        }
     }
 
     private async Task HandleStrangerKick(ComponentInteractionCreatedEventArgs args, DiscordClient client,
@@ -259,6 +267,9 @@ internal partial class ApplicationWorkflow(
         DiscordMember member,
         DateTime? retainedJoinedAt)
     {
+        MemberRemovalFlight.Enter(entry.ID);
+        try
+        {
         logger.LogInformation("{User} initiating kick of {Member} (current status {Status})",
             args.User, member, entry.Status);
 
@@ -317,6 +328,11 @@ internal partial class ApplicationWorkflow(
         }
 
         await entry.RespondToInteraction(args, client, db);
+        }
+        finally
+        {
+            MemberRemovalFlight.Exit(entry.ID);
+        }
     }
 
     private async Task<bool> RetainedStayStillAdmitsRemovalAsync(

@@ -1,3 +1,5 @@
+using System.Collections.Concurrent;
+
 using IgorBot.Modules;
 using IgorBot.Schema;
 
@@ -598,4 +600,22 @@ internal static class StatusPanelReconciliationPolicy
 
     private static PanelReconciliationDecision Retry() =>
         new(PanelDisposition.Retry, null, null, null, false, false, []);
+}
+
+/// <summary>
+///     Kick and ban handlers in this process. Reconciliation must not offer the button again
+///     while one of them is still talking to Discord, or a second click can race the first rollback.
+/// </summary>
+internal static class MemberRemovalFlight
+{
+    private static readonly ConcurrentDictionary<string, int> Counts = new();
+
+    public static bool IsInFlight(string memberId) =>
+        Counts.TryGetValue(memberId, out int count) && count > 0;
+
+    public static void Enter(string memberId) =>
+        Counts.AddOrUpdate(memberId, 1, static (_, count) => count + 1);
+
+    public static void Exit(string memberId) =>
+        Counts.AddOrUpdate(memberId, 0, static (_, count) => Math.Max(0, count - 1));
 }

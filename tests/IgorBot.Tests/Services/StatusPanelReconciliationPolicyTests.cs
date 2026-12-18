@@ -340,6 +340,18 @@ public sealed class StatusPanelReconciliationPolicyTests
     }
 
     [Fact]
+    public void MemberRemovalFlight_StaysActiveUntilEveryCallerFinishes()
+    {
+        const string memberId = "flight-10-20";
+        MemberRemovalFlight.Enter(memberId);
+        MemberRemovalFlight.Enter(memberId);
+        MemberRemovalFlight.Exit(memberId);
+        MemberRemovalFlight.IsInFlight(memberId).Should().BeTrue();
+        MemberRemovalFlight.Exit(memberId);
+        MemberRemovalFlight.IsInFlight(memberId).Should().BeFalse();
+    }
+
+    [Fact]
     public void PanelFromAnEarlierJoin_DoesNotBelongToTheCurrentMembership()
     {
         DateTime joined = DateTime.UtcNow;
