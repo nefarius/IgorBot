@@ -93,7 +93,9 @@ internal partial class ApplicationWorkflow(
                         // application and returns the member to New, and those old buttons must not apply.
                         bool retainedMemberAction =
                             route.Action is GuildMember.StrangerCommandKick or GuildMember.StrangerCommandBan &&
-                            dbMember.Status is MemberStatus.FullMember or MemberStatus.StrangerRoleRemoved;
+                            dbMember.Status is MemberStatus.FullMember or MemberStatus.StrangerRoleRemoved &&
+                            !StatusPanelReconciliationPolicy.PanelPredatesCurrentMembership(
+                                args.Message.Timestamp, dbMember.JoinedAt);
                         if (application is null && !retainedMemberAction)
                         {
                             logger.LogError("DB Entry with {Id} not found", route.DatabaseId);

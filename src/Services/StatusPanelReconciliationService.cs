@@ -38,7 +38,18 @@ internal sealed class StatusPanelReconciliationService(
         foreach (GuildConfig config in await guildConfigService.GetAllAsync(ct))
         {
             ct.ThrowIfCancellationRequested();
-            await ReconcileGuildAsync(config.GuildId, ct);
+            try
+            {
+                await ReconcileGuildAsync(config.GuildId, ct);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                logger.LogError(ex, "Status panel reconciliation failed for guild {GuildId}", config.GuildId);
+            }
         }
     }
 

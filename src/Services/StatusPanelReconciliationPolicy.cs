@@ -260,6 +260,14 @@ internal static class StatusPanelReconciliationPolicy
             detach = false;
             includeApplicationActions = true;
         }
+        else if (inGuild && rolesConfigured &&
+                 member.Status is MemberStatus.FullMember or MemberStatus.StrangerRoleRemoved &&
+                 live.HasRole(strangerRoleId) && !live.HasRole(memberRoleId))
+        {
+            // Status was recorded, then the panel edit failed and the member role was taken away.
+            // The application is still the applicant's record, so do not retire it on the retry.
+            return Retry();
+        }
         else if (member.HasLeftGuild || !member.CanShowApplicationActions)
         {
             detach = true;
@@ -458,10 +466,17 @@ internal static class StatusPanelReconciliationPolicy
     private static bool StatusMatches(StatusPanelView panel, MemberStatus status) =>
         string.Equals(panel.Status?.Trim(), status.ToString(), StringComparison.Ordinal);
 
-    private static bool PanelPredatesJoin(StatusPanelView panel, GuildMember member)
+    private static bool PanelPredatesJoin(StatusPanelView panel, GuildMember member) =>
+        PanelPredatesCurrentMembership(panel.CreatedAt, member.JoinedAt);
+
+    /// <summary>
+    ///     True when the panel was posted before the member's current join. A rejoin reuses the same
+    ///     document, so an older panel must not act on the new stay.
+    /// </summary>
+    internal static bool PanelPredatesCurrentMembership(DateTimeOffset createdAt, DateTime joinedAt)
     {
-        DateTime joined = DateTime.SpecifyKind(member.JoinedAt, DateTimeKind.Utc);
-        return panel.CreatedAt.UtcDateTime < joined;
+        DateTime joined = DateTime.SpecifyKind(joinedAt, DateTimeKind.Utc);
+        return createdAt.UtcDateTime < joined;
     }
 
     /// <summary>

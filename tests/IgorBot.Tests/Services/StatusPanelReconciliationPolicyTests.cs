@@ -247,6 +247,27 @@ public sealed class StatusPanelReconciliationPolicyTests
     }
 
     [Fact]
+    public void DecideTracked_InterruptedPromotion_KeepsTheApplicationWhenTheMemberRoleIsGone()
+    {
+        GuildMember member = Member(MemberStatus.FullMember, App());
+        StatusPanelView panel = Panel(member.ID, nameof(MemberStatus.FullMember),
+            Button(member.ID, GuildMember.StrangerCommandKick, "Kick"),
+            Button(App().ID, StrangerApplicationEmbed.StrangerCommandPromote, "Promote"));
+
+        StatusPanelReconciliationPolicy.DecideTracked(
+                member, panel, LiveMember.InGuild(StrangerRole), StrangerRole, MemberRole)
+            .Disposition.Should().Be(PanelDisposition.Retry);
+    }
+
+    [Fact]
+    public void PanelFromAnEarlierJoin_DoesNotBelongToTheCurrentMembership()
+    {
+        DateTime joined = DateTime.UtcNow;
+        StatusPanelReconciliationPolicy.PanelPredatesCurrentMembership(joined.AddMinutes(-5), joined).Should().BeTrue();
+        StatusPanelReconciliationPolicy.PanelPredatesCurrentMembership(joined.AddMinutes(5), joined).Should().BeFalse();
+    }
+
+    [Fact]
     public void DecideTracked_UnconfirmedRemoval_KeepsTheApplicationWhileTheMemberIsPresent()
     {
         GuildMember member = Member(MemberStatus.AutoKicked, App());
