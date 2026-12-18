@@ -59,6 +59,71 @@ internal sealed partial class GuildMember
         return TransitionCoreAsync(db, next, reason, actorId, allowedFrom, extraMatch);
     }
 
+    /// <summary>
+    ///     Records <paramref name="marked"/> only from the status persisted at the write.
+    ///     Returns that replaced status, or null when the stay changed or the write lost the race twice.
+    ///     A click that observed an older status must not roll a newer promotion back to it.
+    /// </summary>
+    internal async Task<MemberStatus?> TryMarkRemovalAsync(
+        DB db,
+        MemberStatus marked,
+        DateTime? retainedJoinedAt,
+        string? reason,
+        ulong? actorId)
+    {
+        for (int attempt = 0; attempt < 2; attempt++)
+        {
+            GuildMember? current = await db.Find<GuildMember>().OneAsync(ID);
+            if (current is null ||
+                (retainedJoinedAt is DateTime stay && current.JoinedAt != stay))
+            {
+                return null;
+            }
+
+            Status = current.Status;
+            StatusHistory = current.StatusHistory;
+
+            if (current.Status == marked)
+            {
+                if (!await TryTransitionAsync(
+                        db,
+                        marked,
+                        reason: reason,
+                        actorId: actorId,
+                        extraMatch: StayFilter(retainedJoinedAt)))
+                {
+                    return null;
+                }
+
+                return StatusPanelReconciliationPolicy.StatusToRestoreAfterFailedRemoval(current, marked);
+            }
+
+            IReadOnlyCollection<MemberStatus>? legal = MemberTransitionPolicy.AllowedFrom(marked);
+            if (legal is not null && !legal.Contains(current.Status))
+            {
+                return null;
+            }
+
+            MemberStatus observed = current.Status;
+            if (await TryTransitionAsync(
+                    db,
+                    marked,
+                    allowedFrom: [observed],
+                    reason: reason,
+                    actorId: actorId,
+                    extraMatch: StayFilter(retainedJoinedAt)))
+            {
+                return observed;
+            }
+        }
+
+        return null;
+    }
+
+    private static Func<FilterDefinitionBuilder<GuildMember>, FilterDefinition<GuildMember>>? StayFilter(
+        DateTime? retainedJoinedAt) =>
+        retainedJoinedAt is DateTime joined ? filters => filters.Eq(member => member.JoinedAt, joined) : null;
+
     private async Task<bool> TransitionCoreAsync(
         DB db,
         MemberStatus next,
@@ -719,11 +784,32 @@ internal sealed partial class GuildMember
     ///     Reloads the member first so a snapshot taken at click time cannot put buttons back
     ///     onto a panel whose application was deleted by a concurrent role or removal event.
     /// </summary>
-    public Task RespondToInteraction(ComponentInteractionCreatedEventArgs args, DiscordClient client, DB db)
+    public Task RespondToInteraction(
+        ComponentInteractionCreatedEventArgs args,
+        DiscordClient client,
+        DB db,
+        DateTime? admittedJoinedAt = null)
     {
         return WithApplicationWidgetGateAsync(async () =>
         {
             GuildMember source = await db.Find<GuildMember>().OneAsync(ID) ?? this;
+            // The stay check and the embed come from this reload. A rejoin that lands after an
+            // earlier read must not publish the new stay on the panel that was clicked.
+            if (admittedJoinedAt is DateTime admitted && source.JoinedAt != admitted)
+            {
+                Log.Information(
+                    "Removal of {MemberId} completed after a new stay began; leaving that stay off the old panel",
+                    ID);
+                DiscordWebhookBuilder inert = new();
+                foreach (DiscordEmbed embed in args.Message.Embeds)
+                {
+                    inert.AddEmbed(embed);
+                }
+
+                await args.Interaction.EditOriginalResponseAsync(inert);
+                return;
+            }
+
             // Kick and ban stay: their ids name the member, not a particular panel.
             // Promote and disable-auto-kick name an application message, so they belong only on that message.
             bool panelMatchesApplication = source.Application?.MessageId == args.Message.Id;

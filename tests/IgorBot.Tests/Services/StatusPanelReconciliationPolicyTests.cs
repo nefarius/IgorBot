@@ -432,7 +432,17 @@ public sealed class StatusPanelReconciliationPolicyTests
         Task enter = Task.Run(() => MemberRemovalFlight.Enter(memberId));
         try
         {
-            await Task.Delay(100);
+            DateTime deadline = DateTime.UtcNow + TimeSpan.FromSeconds(2);
+            while (!MemberRemovalFlight.IsWaiting(memberId))
+            {
+                if (DateTime.UtcNow > deadline)
+                {
+                    throw new TimeoutException("The entrant did not reach the removal gate.");
+                }
+
+                await Task.Yield();
+            }
+
             enter.IsCompleted.Should().BeFalse();
         }
         finally

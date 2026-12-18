@@ -700,6 +700,31 @@ public sealed class StatusPanelReconciliationTests(MongoFixture mongo) : IAsyncL
     }
 
     [Fact]
+    public async Task RemovalMark_ReplacesThePersistedStatusRatherThanTheStaleSnapshot()
+    {
+        GuildMember stale = await SeedAsync(
+            MemberStatus.StrangerRoleRemoved, messageId: null, submitted: false, memberId: 92);
+        GuildMember promoted = (await _db.Find<GuildMember>().OneAsync(stale.ID))!;
+        (await promoted.TryTransitionAsync(_db, MemberStatus.FullMember, reason: "role event")).Should().BeTrue();
+
+        MemberStatus? replaced = await stale.TryMarkRemovalAsync(
+            _db, MemberStatus.KickedByModerator, retainedJoinedAt: null, reason: "kick", actorId: null);
+
+        replaced.Should().Be(MemberStatus.FullMember);
+        GuildMember marked = (await _db.Find<GuildMember>().OneAsync(stale.ID))!;
+        marked.Status.Should().Be(MemberStatus.KickedByModerator);
+        marked.StatusHistory.Should().Contain(evt =>
+            evt.From == MemberStatus.FullMember && evt.To == MemberStatus.KickedByModerator);
+
+        (await marked.TryTransitionAsync(
+            _db,
+            replaced!.Value,
+            allowedFrom: [MemberStatus.KickedByModerator],
+            reason: "rollback after failed kick")).Should().BeTrue();
+        (await _db.Find<GuildMember>().OneAsync(stale.ID))!.Status.Should().Be(MemberStatus.FullMember);
+    }
+
+    [Fact]
     public async Task StatusTransition_RequiresTheObservedApplicationMessage()
     {
         GuildMember member = await SeedAsync(MemberStatus.Onboarding, messageId: 90, submitted: false);

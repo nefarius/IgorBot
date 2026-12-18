@@ -1,5 +1,3 @@
-using System.Collections.Concurrent;
-
 using IgorBot.Modules;
 using IgorBot.Schema;
 
@@ -659,73 +657,308 @@ internal static class StatusPanelReconciliationPolicy
 /// </summary>
 internal static class MemberRemovalFlight
 {
-    private static readonly ConcurrentDictionary<string, Slot> Slots = new();
+    private static readonly object Sync = new();
+
+    private static readonly Dictionary<string, Slot> Slots = new();
 
     private sealed class Slot
     {
         public readonly SemaphoreSlim Gate = new(1, 1);
 
         public int Count;
+
+        public int Pending;
+
+        public int References;
+
+        public int Waiters;
     }
 
-    private static Slot For(string memberId) => Slots.GetOrAdd(memberId, static _ => new Slot());
-
-    public static bool IsInFlight(string memberId) =>
-        Slots.TryGetValue(memberId, out Slot? slot) && Volatile.Read(ref slot.Count) > 0;
-
-    public static void Enter(string memberId)
+    public static bool IsInFlight(string memberId)
     {
-        Slot slot = For(memberId);
-        slot.Gate.Wait();
+        lock (Sync)
+        {
+            return Slots.TryGetValue(memberId, out Slot? slot) && (slot.Count > 0 || slot.Pending > 0);
+        }
+    }
+
+    /// <summary>True while a caller is blocked on this member's removal gate.</summary>
+    internal static bool IsWaiting(string memberId)
+    {
+        lock (Sync)
+        {
+            return Slots.TryGetValue(memberId, out Slot? slot) && slot.Waiters > 0;
+        }
+    }
+
+    /// <summary>
+    ///     Admits the removal when the gate is free. Returns false when a detach commit already holds it,
+    ///     without waiting, so the click can still be acknowledged inside Discord's deadline.
+    /// </summary>
+    public static bool TryEnter(string memberId)
+    {
+        Slot slot = Borrow(memberId);
         try
         {
-            slot.Count++;
+            if (!slot.Gate.Wait(0))
+            {
+                return false;
+            }
+
+            try
+            {
+                slot.Count++;
+                return true;
+            }
+            finally
+            {
+                slot.Gate.Release();
+            }
         }
         finally
         {
-            slot.Gate.Release();
+            Return(memberId, slot);
+        }
+    }
+
+    /// <summary>
+    ///     Records the click before the gate is free. Reconciliation and a detach commit both see it,
+    ///     and the acknowledgement does not wait.
+    /// </summary>
+    public static void Announce(string memberId)
+    {
+        lock (Sync)
+        {
+            Slot slot = BorrowLocked(memberId);
+            slot.Pending++;
+        }
+    }
+
+    /// <summary>Drops an <see cref="Announce"/> that never became an admission.</summary>
+    public static void Renounce(string memberId)
+    {
+        lock (Sync)
+        {
+            if (!Slots.TryGetValue(memberId, out Slot? slot))
+            {
+                return;
+            }
+
+            slot.Pending = Math.Max(0, slot.Pending - 1);
+            slot.References--;
+            TryDrop(memberId, slot);
+        }
+    }
+
+    public static void Enter(string memberId)
+    {
+        Slot slot = Borrow(memberId);
+        try
+        {
+            Wait(slot);
+            try
+            {
+                slot.Count++;
+            }
+            finally
+            {
+                slot.Gate.Release();
+            }
+        }
+        finally
+        {
+            Return(memberId, slot);
+        }
+    }
+
+    public static async Task EnterAsync(string memberId)
+    {
+        Slot slot = Borrow(memberId);
+        try
+        {
+            await WaitAsync(slot);
+            try
+            {
+                ConsumeAnnouncement(slot);
+                slot.Count++;
+            }
+            finally
+            {
+                slot.Gate.Release();
+            }
+        }
+        finally
+        {
+            Return(memberId, slot);
         }
     }
 
     public static void Exit(string memberId)
     {
-        if (!Slots.TryGetValue(memberId, out Slot? slot))
+        Slot? slot;
+        lock (Sync)
         {
-            return;
+            if (!Slots.TryGetValue(memberId, out slot))
+            {
+                return;
+            }
+
+            slot.References++;
         }
 
-        slot.Gate.Wait();
         try
         {
-            slot.Count = Math.Max(0, slot.Count - 1);
+            Wait(slot);
+            try
+            {
+                slot.Count = Math.Max(0, slot.Count - 1);
+            }
+            finally
+            {
+                slot.Gate.Release();
+            }
         }
         finally
         {
-            slot.Gate.Release();
+            Return(memberId, slot);
         }
     }
 
     /// <summary>
-    ///     Runs <paramref name="commit"/> only while no removal is admitted, holding that exclusion
-    ///     for the whole commit. A kick or ban that arrives during the commit waits until it finishes,
-    ///     and a removal already admitted keeps the application.
+    ///     Runs <paramref name="commit"/> only while no removal is admitted or announced, holding that
+    ///     exclusion for the whole commit. A kick or ban that arrives during the commit waits until it finishes.
     /// </summary>
     public static async Task<bool> TryRunExclusiveAsync(string memberId, Func<Task<bool>> commit)
     {
-        Slot slot = For(memberId);
-        await slot.Gate.WaitAsync();
+        Slot slot = Borrow(memberId);
         try
         {
-            if (slot.Count > 0)
+            await WaitAsync(slot);
+            try
             {
-                return false;
-            }
+                if (slot.Count > 0 || slot.Pending > 0)
+                {
+                    return false;
+                }
 
-            return await commit();
+                return await commit();
+            }
+            finally
+            {
+                slot.Gate.Release();
+            }
         }
         finally
         {
-            slot.Gate.Release();
+            Return(memberId, slot);
         }
+    }
+
+    private static void Wait(Slot slot)
+    {
+        NoteWaiting(slot);
+        try
+        {
+            slot.Gate.Wait();
+        }
+        catch
+        {
+            ClearWaiting(slot);
+            throw;
+        }
+
+        ClearWaiting(slot);
+    }
+
+    private static async Task WaitAsync(Slot slot)
+    {
+        NoteWaiting(slot);
+        try
+        {
+            await slot.Gate.WaitAsync();
+        }
+        catch
+        {
+            ClearWaiting(slot);
+            throw;
+        }
+
+        ClearWaiting(slot);
+    }
+
+    private static void NoteWaiting(Slot slot)
+    {
+        lock (Sync)
+        {
+            slot.Waiters++;
+        }
+    }
+
+    private static void ClearWaiting(Slot slot)
+    {
+        lock (Sync)
+        {
+            slot.Waiters = Math.Max(0, slot.Waiters - 1);
+        }
+    }
+
+    /// <summary>Turns one <see cref="Announce"/> into the reference the announcement was holding.</summary>
+    private static void ConsumeAnnouncement(Slot slot)
+    {
+        lock (Sync)
+        {
+            if (slot.Pending <= 0)
+            {
+                return;
+            }
+
+            slot.Pending--;
+            slot.References--;
+            // The caller still holds its own reference, so this cannot be the last one.
+        }
+    }
+
+    private static Slot Borrow(string memberId)
+    {
+        lock (Sync)
+        {
+            return BorrowLocked(memberId);
+        }
+    }
+
+    private static Slot BorrowLocked(string memberId)
+    {
+        if (!Slots.TryGetValue(memberId, out Slot? slot))
+        {
+            slot = new Slot();
+            Slots.Add(memberId, slot);
+        }
+
+        slot.References++;
+        return slot;
+    }
+
+    private static void Return(string memberId, Slot slot)
+    {
+        lock (Sync)
+        {
+            slot.References--;
+            TryDrop(memberId, slot);
+        }
+    }
+
+    private static void TryDrop(string memberId, Slot slot)
+    {
+        if (slot.References > 0 || slot.Count > 0 || slot.Pending > 0 || slot.Waiters > 0)
+        {
+            return;
+        }
+
+        if (Slots.TryGetValue(memberId, out Slot? current) && ReferenceEquals(current, slot))
+        {
+            Slots.Remove(memberId);
+        }
+
+        slot.Gate.Dispose();
     }
 }
