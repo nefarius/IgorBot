@@ -776,6 +776,30 @@ public sealed class StatusPanelReconciliationTests(MongoFixture mongo) : IAsyncL
     }
 
     [Fact]
+    public async Task TrackedPromotion_KeepsTheApplicationWhenTheMemberRejoinsDuringTheEdit()
+    {
+        GuildMember member = await SeedAsync(
+            MemberStatus.QuestionnaireSubmitted, messageId: 95, submitted: true, memberId: 95);
+        FakePanels panels = new()
+        {
+            Roster = { [member.MemberId] = LiveMember.InGuild(MemberRole) },
+            Messages =
+            [
+                View(95, member.ID, nameof(MemberStatus.QuestionnaireSubmitted),
+                    Button(ApplicationId(95), StrangerApplicationEmbed.StrangerCommandPromote, "Promote"))
+            ]
+        };
+        panels.OnTrackedEdit = () =>
+            panels.Probe[member.MemberId] = LiveMember.InGuild(DateTimeOffset.UtcNow.AddMinutes(1), MemberRole);
+
+        await Service(panels).ReconcileGuildAsync(GuildId);
+
+        GuildMember loaded = (await _db.Find<GuildMember>().OneAsync(member.ID))!;
+        loaded.Status.Should().Be(MemberStatus.FullMember);
+        loaded.Application.Should().NotBeNull();
+    }
+
+    [Fact]
     public async Task StatusTransition_RequiresTheObservedApplicationMessage()
     {
         GuildMember member = await SeedAsync(MemberStatus.Onboarding, messageId: 90, submitted: false);

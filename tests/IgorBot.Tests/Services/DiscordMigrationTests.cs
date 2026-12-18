@@ -131,6 +131,26 @@ public sealed class MemberDeparturePolicyTests
     {
         MemberDeparturePolicy.ConcurrentTerminalStatusGrace.Should().Be(TimeSpan.FromMilliseconds(500));
     }
+
+    [Fact]
+    public void TargetsCurrentStay_IgnoresALeaveFromAnEarlierDiscordJoin()
+    {
+        DateTime currentJoin = new(2026, 6, 2, 12, 0, 0, DateTimeKind.Utc);
+        GuildMember member = new()
+        {
+            GuildId = 1,
+            MemberId = 2,
+            Member = "member",
+            Mention = "@member",
+            DiscordJoinedAt = currentJoin
+        };
+
+        MemberDeparturePolicy.TargetsCurrentStay(member, currentJoin).Should().BeTrue();
+        MemberDeparturePolicy.TargetsCurrentStay(member, currentJoin.AddMilliseconds(400)).Should().BeTrue();
+        MemberDeparturePolicy.TargetsCurrentStay(member, currentJoin.AddMinutes(-30)).Should().BeFalse();
+        member.DiscordJoinedAt = null;
+        MemberDeparturePolicy.TargetsCurrentStay(member, currentJoin.AddMinutes(-30)).Should().BeTrue();
+    }
 }
 
 public sealed class ModerationWidgetSpecTests

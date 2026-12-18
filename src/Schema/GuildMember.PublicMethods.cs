@@ -542,7 +542,8 @@ internal sealed partial class GuildMember
         string mention,
         MemberStatus initialStatus,
         string? initialReason,
-        MemberStatusEvent? initialEvent = null)
+        MemberStatusEvent? initialEvent = null,
+        DateTime? discordJoinedAt = null)
     {
         string id = $"{guildId}-{memberId}";
         DateTime now = DateTime.UtcNow;
@@ -555,6 +556,7 @@ internal sealed partial class GuildMember
             .SetOnInsert(m => m.Member, display)
             .SetOnInsert(m => m.Mention, mention)
             .SetOnInsert(m => m.JoinedAt, now)
+            .SetOnInsert(m => m.DiscordJoinedAt, discordJoinedAt)
             .SetOnInsert(m => m.Status, initialStatus)
             .SetOnInsert(m => m.StatusChangedAt, initialStatus == MemberStatus.Unknown ? null : (DateTime?)now)
             .SetOnInsert(m => m.StatusReason, initialReason)
@@ -595,7 +597,7 @@ internal sealed partial class GuildMember
     ///     detaches the old channel/widget and records a rejoin event. Skipped (returns <see langword="false" />)
     ///     when a honeypot ban was recorded moments ago, so a slow join handler cannot undo a ban that raced it.
     /// </summary>
-    public async Task<bool> ReactivateAsync(DB db)
+    public async Task<bool> ReactivateAsync(DB db, DateTime? discordJoinedAt = null)
     {
         DateTime now = DateTime.UtcNow;
         DateTime banCutoff = now - MemberTransitionPolicy.ExternalKickUpgradeWindow;
@@ -605,7 +607,7 @@ internal sealed partial class GuildMember
             From = Status, To = MemberStatus.New, At = now, Reason = "rejoin"
         };
 
-        UpdateResult result = await db.Update<GuildMember>()
+        var update = db.Update<GuildMember>()
             .MatchID(ID)
             .Match(f => !(f.Eq(m => m.Status, MemberStatus.BannedByHoneypot) &
                           f.Gt(m => m.StatusChangedAt, (DateTime?)banCutoff)))
@@ -624,8 +626,13 @@ internal sealed partial class GuildMember
             .Modify(m => m.RemovedByModeration, false)
             .Modify(m => m.Application, (StrangerApplicationEmbed?)null)
             .Modify(m => m.Channel, (NewbieChannel?)null)
-            .Modify(m => m.LastOnboardingDecision, (OnboardingDecisionRecord?)null)
-            .ExecuteAsync();
+            .Modify(m => m.LastOnboardingDecision, (OnboardingDecisionRecord?)null);
+        if (discordJoinedAt is DateTime discordJoin)
+        {
+            update = update.Modify(m => m.DiscordJoinedAt, (DateTime?)discordJoin);
+        }
+
+        UpdateResult result = await update.ExecuteAsync();
 
         if (result.MatchedCount == 0)
         {
@@ -635,6 +642,11 @@ internal sealed partial class GuildMember
 
         Reset();
         JoinedAt = now;
+        if (discordJoinedAt is DateTime recordedJoin)
+        {
+            DiscordJoinedAt = recordedJoin;
+        }
+
         return true;
     }
 

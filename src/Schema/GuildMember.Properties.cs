@@ -44,6 +44,12 @@ internal sealed partial class GuildMember
     public DateTime JoinedAt { get; set; } = DateTime.UtcNow;
 
     /// <summary>
+    ///     Discord's own join timestamp for the current stay. A leave event whose member joined at a
+    ///     different time belongs to an earlier stay.
+    /// </summary>
+    public DateTime? DiscordJoinedAt { get; set; }
+
+    /// <summary>
     ///     Last guild leave timestamp.
     /// </summary>
     public DateTime? LeftAt { get; set; }

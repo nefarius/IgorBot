@@ -13,6 +13,22 @@ internal static class MemberDeparturePolicy
     public static bool ShouldWaitForConcurrentTerminalWrite(GuildMember member) =>
         MemberLifecycleClassifier.IsEligibleForVoluntaryLeave(member);
 
+    /// <summary>
+    ///     A leave event names the Discord join of the member who left. Once a rejoin has stored a
+    ///     different Discord join, that event must not change the new stay. Documents that never
+    ///     recorded a Discord join keep the previous behavior.
+    /// </summary>
+    public static bool TargetsCurrentStay(GuildMember member, DateTimeOffset? departedDiscordJoin)
+    {
+        if (departedDiscordJoin is not DateTimeOffset departed || member.DiscordJoinedAt is not DateTime current)
+        {
+            return true;
+        }
+
+        DateTime currentUtc = DateTime.SpecifyKind(current, DateTimeKind.Utc);
+        return Math.Abs((currentUtc - departed.UtcDateTime).TotalSeconds) <= 1;
+    }
+
     public static string ReasonFor(VoluntaryLeavePath path) =>
         path switch
         {

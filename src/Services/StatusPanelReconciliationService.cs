@@ -227,7 +227,7 @@ internal sealed class StatusPanelReconciliationService(
 
                     return new TrackedWidgetReconciliation(null, null, null, false, false, true);
                 },
-                current => RolesStillAllowDetachAsync(config, current, ct));
+                current => RolesStillAllowDetachAsync(config, current, null, ct));
             if (detached == TrackedWidgetReconcileResult.Deferred)
             {
                 logger.LogInformation(
@@ -350,7 +350,7 @@ internal sealed class StatusPanelReconciliationService(
                     againRedraw,
                     again.Detach);
             },
-            current => RolesStillAllowDetachAsync(config, current, ct));
+            current => RolesStillAllowDetachAsync(config, current, fetch.Panel.CreatedAt, ct));
         if (result == TrackedWidgetReconcileResult.Applied)
         {
             logger.LogInformation(
@@ -679,10 +679,18 @@ internal sealed class StatusPanelReconciliationService(
     ///     The role read that justified retirement can be stale by the time the panel edit finishes.
     ///     Ask Discord once more before deleting the application.
     /// </summary>
-    private async Task<bool> RolesStillAllowDetachAsync(GuildConfig config, GuildMember member, CancellationToken ct)
+    private async Task<bool> RolesStillAllowDetachAsync(
+        GuildConfig config, GuildMember member, DateTimeOffset? panelCreatedAt, CancellationToken ct)
     {
         LiveMember live = await client.ProbeMemberAsync(config.GuildId, member.MemberId, ct);
         if (live.Membership == LiveMembership.Unknown)
+        {
+            return false;
+        }
+
+        // A rejoin during the edit makes the member role look like the promotion that justified retirement.
+        if (panelCreatedAt is DateTimeOffset created &&
+            StatusPanelReconciliationPolicy.PanelPredatesDiscordJoin(created, live.JoinedAt))
         {
             return false;
         }

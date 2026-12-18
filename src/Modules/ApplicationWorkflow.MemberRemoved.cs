@@ -48,8 +48,17 @@ internal partial class ApplicationWorkflow
 
         GuildMember member = memberOrNull;
 
+        DateTimeOffset? departedJoin = e.Member.JoinedAt;
         ObservableBackgroundWork.Run(async cancellationToken =>
         {
+            member = (await db.Find<GuildMember>().OneAsync(entityId)) ?? member;
+            if (!MemberDeparturePolicy.TargetsCurrentStay(member, departedJoin))
+            {
+                logger.LogInformation(
+                    "{Member} departure belongs to an earlier stay; leaving the current stay untouched", e.Member);
+                return;
+            }
+
             // Record departure. Only transition to LeftVoluntarily when no more-specific
             // terminal cause (mod kick, ban, auto-kick, honeypot) has already been set.
             // For un-migrated documents (Status == Unknown) the legacy timestamp fields
@@ -63,6 +72,13 @@ internal partial class ApplicationWorkflow
             {
                 await Task.Delay(MemberDeparturePolicy.ConcurrentTerminalStatusGrace, cancellationToken);
                 member = (await db.Find<GuildMember>().OneAsync(entityId)) ?? member;
+                if (!MemberDeparturePolicy.TargetsCurrentStay(member, departedJoin))
+                {
+                    logger.LogInformation(
+                        "{Member} rejoined while the departure was waiting; leaving the current stay untouched",
+                        e.Member);
+                    return;
+                }
             }
 
             MemberStatusEvent? lastEvent = member.StatusHistory.LastOrDefault();
