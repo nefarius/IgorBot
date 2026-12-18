@@ -145,6 +145,7 @@ void ConfigureLogging(HostBuilderContext hostBuilderContext, IServiceCollection 
 {
     Logger logger = new LoggerConfiguration()
         .ReadFrom.Configuration(hostBuilderContext.Configuration)
+        .Filter.ByExcluding(DiscordLogFilters.IsExpectedMemberOrBanNotFound)
         .CreateLogger();
 
     serviceCollection.AddLogging(b =>

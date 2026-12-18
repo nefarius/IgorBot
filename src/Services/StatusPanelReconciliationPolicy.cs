@@ -390,6 +390,30 @@ internal static class StatusPanelReconciliationPolicy
         return ButtonsOrSkip(panel, []);
     }
 
+    /// <summary>
+    ///     True when <see cref="DecideDetached"/> can keep buttons or defer only because the member is still in the guild.
+    ///     A recorded departure whose buttons are impossible either way does not need a live lookup.
+    /// </summary>
+    public static bool NeedsLiveMembershipForDetached(GuildMember? member, StatusPanelView panel)
+    {
+        if (member is not { Application: null })
+        {
+            return false;
+        }
+
+        if (member.CanShowApplicationActions &&
+            panel.CreatedAt > DateTimeOffset.UtcNow - UnpublishedPanelGrace)
+        {
+            return true;
+        }
+
+        return !PanelPredatesJoin(panel, member) &&
+               member.Status is MemberStatus.FullMember
+                   or MemberStatus.StrangerRoleRemoved
+                   or MemberStatus.KickedByModerator
+                   or MemberStatus.BannedByModerator;
+    }
+
     public static PanelScanStep AdvanceBacklog(
         PanelScanCursor cursor,
         IReadOnlyList<ulong> messageIds,

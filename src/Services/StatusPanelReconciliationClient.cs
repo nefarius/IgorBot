@@ -42,10 +42,16 @@ internal interface IStatusPanelReconciliationClient
 
     Task<IReadOnlyDictionary<ulong, LiveMember>> GetRosterAsync(ulong guildId, CancellationToken ct);
 
-    Task<LiveMember> ConfirmAbsentMemberAsync(ulong guildId, ulong memberId, CancellationToken ct);
+    /// <summary>
+    ///     Reads a member who was missing from the roster.
+    ///     <paramref name="checkBan"/> is set only when a ban would change the recorded departure.
+    /// </summary>
+    Task<LiveMember> ConfirmAbsentMemberAsync(
+        ulong guildId, ulong memberId, CancellationToken ct, bool checkBan = false);
 
     /// <summary>Live guild read that ignores the roster snapshot from the start of the run.</summary>
-    Task<LiveMember> ProbeMemberAsync(ulong guildId, ulong memberId, CancellationToken ct);
+    Task<LiveMember> ProbeMemberAsync(
+        ulong guildId, ulong memberId, CancellationToken ct, bool checkBan = false);
 
     Task<PanelFetch> GetPanelAsync(ulong guildId, ulong channelId, ulong messageId, CancellationToken ct);
 
@@ -71,6 +77,10 @@ internal sealed class DiscordStatusPanelReconciliationClient(DiscordClient disco
 
     private readonly SemaphoreSlim _throttle = new(1, 1);
 
+    private readonly object _messageGate = new();
+
+    private (ulong ChannelId, ulong MessageId, DiscordMessage Message)? _fetchedMessage;
+
     public bool IsGuildAvailable(ulong guildId) => discord.Guilds.ContainsKey(guildId);
 
     public async Task<IReadOnlyDictionary<ulong, LiveMember>> GetRosterAsync(ulong guildId, CancellationToken ct)
@@ -86,15 +96,18 @@ internal sealed class DiscordStatusPanelReconciliationClient(DiscordClient disco
         return roster;
     }
 
-    public Task<LiveMember> ConfirmAbsentMemberAsync(ulong guildId, ulong memberId, CancellationToken ct) =>
-        ReadMemberAsync(discord.Guilds[guildId], memberId, ct);
+    public Task<LiveMember> ConfirmAbsentMemberAsync(
+        ulong guildId, ulong memberId, CancellationToken ct, bool checkBan = false) =>
+        ReadMemberAsync(discord.Guilds[guildId], memberId, checkBan, ct);
 
-    public Task<LiveMember> ProbeMemberAsync(ulong guildId, ulong memberId, CancellationToken ct) =>
+    public Task<LiveMember> ProbeMemberAsync(
+        ulong guildId, ulong memberId, CancellationToken ct, bool checkBan = false) =>
         discord.Guilds.TryGetValue(guildId, out DiscordGuild? guild)
-            ? ReadMemberAsync(guild, memberId, ct)
+            ? ReadMemberAsync(guild, memberId, checkBan, ct)
             : Task.FromResult(LiveMember.Unknown);
 
-    private async Task<LiveMember> ReadMemberAsync(DiscordGuild guild, ulong memberId, CancellationToken ct)
+    private async Task<LiveMember> ReadMemberAsync(
+        DiscordGuild guild, ulong memberId, bool checkBan, CancellationToken ct)
     {
         await WaitAsync(ct);
         try
@@ -104,7 +117,10 @@ internal sealed class DiscordStatusPanelReconciliationClient(DiscordClient disco
         }
         catch (NotFoundException)
         {
-            // Confirm whether the absence is a ban before classifying the departure.
+            if (!checkBan)
+            {
+                return LiveMember.NotInGuild();
+            }
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -144,6 +160,7 @@ internal sealed class DiscordStatusPanelReconciliationClient(DiscordClient disco
         {
             await WaitAsync(ct);
             DiscordMessage message = await channel.GetMessageAsync(messageId);
+            RememberMessage(channelId, messageId, message);
             return PanelFetch.Found(Map(message));
         }
         catch (NotFoundException)
@@ -188,8 +205,13 @@ internal sealed class DiscordStatusPanelReconciliationClient(DiscordClient disco
 
         try
         {
-            await WaitAsync(ct);
-            DiscordMessage message = await channel.GetMessageAsync(member.Application.MessageId);
+            DiscordMessage? message = TakeMessage(member.Application.ChannelId, member.Application.MessageId);
+            if (message is null)
+            {
+                await WaitAsync(ct);
+                message = await channel.GetMessageAsync(member.Application.MessageId);
+            }
+
             await WaitAsync(ct);
             await message.ModifyAsync(member.BuildApplicationWidgetMessage(discord, includeApplicationActions));
             return PanelEditResult.Edited;
@@ -360,6 +382,30 @@ internal sealed class DiscordStatusPanelReconciliationClient(DiscordClient disco
 
         bool authoredByBot = discord.CurrentUser is not null && message.Author?.Id == discord.CurrentUser.Id;
         return new StatusPanelView(message.Id, authoredByBot, message.Timestamp, databaseId, status, rows);
+    }
+
+    private void RememberMessage(ulong channelId, ulong messageId, DiscordMessage message)
+    {
+        lock (_messageGate)
+        {
+            _fetchedMessage = (channelId, messageId, message);
+        }
+    }
+
+    private DiscordMessage? TakeMessage(ulong channelId, ulong messageId)
+    {
+        lock (_messageGate)
+        {
+            if (_fetchedMessage is not { } fetched ||
+                fetched.ChannelId != channelId ||
+                fetched.MessageId != messageId)
+            {
+                return null;
+            }
+
+            _fetchedMessage = null;
+            return fetched.Message;
+        }
     }
 
     private async Task WaitAsync(CancellationToken ct)

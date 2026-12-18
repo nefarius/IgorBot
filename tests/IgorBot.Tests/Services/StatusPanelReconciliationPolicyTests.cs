@@ -657,6 +657,73 @@ public sealed class StatusPanelReconciliationPolicyTests
         done.Cursor.HighWaterMessageId.Should().Be(11);
     }
 
+    [Fact]
+    public void NeedsLiveMembershipForDetached_MatchesWhetherLiveMembershipChangesTheDecision()
+    {
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        foreach (MemberStatus status in Enum.GetValues<MemberStatus>())
+        {
+            foreach (bool withApplication in new[] { false, true })
+            {
+                foreach (TimeSpan panelAge in new[] { TimeSpan.FromSeconds(30), TimeSpan.FromMinutes(5), TimeSpan.FromDays(3) })
+                {
+                    GuildMember member = Member(status, withApplication ? App() : null);
+                    member.JoinedAt = now.UtcDateTime.AddHours(-2);
+                    StatusPanelView panel = new(
+                        2, true, now - panelAge, member.ID, status.ToString(),
+                        [[
+                            Button(member.ID, GuildMember.StrangerCommandKick, "Kick"),
+                            Button(member.ID, GuildMember.StrangerCommandBan, "Ban")
+                        ]]);
+
+                    bool needs = StatusPanelReconciliationPolicy.NeedsLiveMembershipForDetached(member, panel);
+                    PanelReconciliationDecision absent =
+                        StatusPanelReconciliationPolicy.DecideDetached(member, panel, LiveMember.NotInGuild());
+                    PanelReconciliationDecision present = StatusPanelReconciliationPolicy.DecideDetached(
+                        member, panel, LiveMember.InGuild(panel.CreatedAt.AddMinutes(-1), MemberRole));
+                    PanelReconciliationDecision rejoined = StatusPanelReconciliationPolicy.DecideDetached(
+                        member, panel, LiveMember.InGuild(now.AddMinutes(1), MemberRole));
+                    bool differs = !SameDecision(absent, present) || !SameDecision(absent, rejoined);
+                    needs.Should().Be(differs,
+                        because: $"{status} application={withApplication} age={panelAge} must probe only when membership changes the buttons");
+                }
+            }
+        }
+
+        StatusPanelReconciliationPolicy.NeedsLiveMembershipForDetached(null, Panel("missing", "Onboarding"))
+            .Should().BeFalse();
+    }
+
+    private static bool SameDecision(PanelReconciliationDecision left, PanelReconciliationDecision right)
+    {
+        if (left.Disposition != right.Disposition || left.Detach != right.Detach ||
+            left.TransitionTo != right.TransitionTo || left.Buttons.Count != right.Buttons.Count)
+        {
+            return false;
+        }
+
+        for (int row = 0; row < left.Buttons.Count; row++)
+        {
+            if (left.Buttons[row].Count != right.Buttons[row].Count)
+            {
+                return false;
+            }
+
+            for (int index = 0; index < left.Buttons[row].Count; index++)
+            {
+                ModerationButton actual = left.Buttons[row][index];
+                ModerationButton expected = right.Buttons[row][index];
+                if (actual.CustomId != expected.CustomId || actual.Label != expected.Label ||
+                    actual.Enabled != expected.Enabled)
+                {
+                    return false;
+                }
+            }
+        }
+
+        return true;
+    }
+
     private static StatusPanelButtonView Button(string id, string action, string label, bool disabled = false) =>
         new($"strangers|{id}|{action}", label, disabled);
 

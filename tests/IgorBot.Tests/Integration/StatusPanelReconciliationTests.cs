@@ -77,6 +77,8 @@ public sealed class StatusPanelReconciliationTests(MongoFixture mongo) : IAsyncL
         bannedLoaded.StatusReason.Should().Be(StatusPanelReconciliationPolicy.BannedWhileOfflineReason);
         bannedLoaded.Application.Should().BeNull();
         panels.TrackedEdits.Should().OnlyContain(edit => edit.IncludeApplicationActions == false);
+        panels.BanChecks.Should().Be(2);
+        panels.MemberReads.Should().Be(4);
     }
 
     [Fact]
@@ -855,6 +857,8 @@ public sealed class StatusPanelReconciliationTests(MongoFixture mongo) : IAsyncL
         retried.Application!.QuestionnaireSubmittedAt.Should().Be(member.Application!.QuestionnaireSubmittedAt);
         retried.Status.Should().Be(original);
         panels.TrackedEdits.Should().ContainSingle().Which.IncludeApplicationActions.Should().BeTrue();
+        panels.BanChecks.Should().Be(0);
+        panels.MemberReads.Should().BeGreaterThanOrEqualTo(2);
     }
 
     [Fact]
@@ -923,6 +927,8 @@ public sealed class StatusPanelReconciliationTests(MongoFixture mongo) : IAsyncL
         GuildMember loaded = (await _db.Find<GuildMember>().OneAsync(member.ID))!;
         loaded.Status.Should().Be(MemberStatus.FullMember);
         loaded.Application.Should().NotBeNull();
+        panels.BanChecks.Should().Be(0);
+        panels.MemberReads.Should().Be(2);
     }
 
     [Fact]
@@ -945,6 +951,77 @@ public sealed class StatusPanelReconciliationTests(MongoFixture mongo) : IAsyncL
             extraMatch: filters => filters.Eq(m => m.Application!.MessageId, 90UL));
         applied.Should().BeTrue();
         (await _db.Find<GuildMember>().OneAsync(member.ID))!.Status.Should().Be(MemberStatus.LeftVoluntarily);
+    }
+
+    [Theory]
+    [InlineData(MemberStatus.LeftVoluntarily)]
+    [InlineData(MemberStatus.AutoKicked)]
+    [InlineData(MemberStatus.KickedByModerator)]
+    public async Task DepartedTrackedPanel_ProbesAgainBeforeDetachAndSkipsTheBanCheck(MemberStatus status)
+    {
+        GuildMember member = await SeedAsync(status, messageId: 410, submitted: true, memberId: 41);
+        FakePanels panels = new()
+        {
+            Messages =
+            [
+                View(410, member.ID, status.ToString(),
+                    Button(ApplicationId(410), StrangerApplicationEmbed.StrangerCommandPromote, "Promote"))
+            ]
+        };
+
+        await Service(panels).ReconcileGuildAsync(GuildId);
+
+        (await _db.Find<GuildMember>().OneAsync(member.ID))!.Application.Should().BeNull();
+        panels.MemberReads.Should().Be(2);
+        panels.BanChecks.Should().Be(0);
+        panels.ConfirmAbsentCalls.Should().Be(0);
+    }
+
+    [Fact]
+    public async Task DepartedTrackedPanel_KeepsTheApplicationWhenTheMemberRejoinsDuringTheEdit()
+    {
+        GuildMember member = await SeedAsync(
+            MemberStatus.LeftVoluntarily, messageId: 411, submitted: true, memberId: 42);
+        FakePanels panels = new()
+        {
+            Messages =
+            [
+                View(411, member.ID, nameof(MemberStatus.LeftVoluntarily),
+                    Button(ApplicationId(411), StrangerApplicationEmbed.StrangerCommandPromote, "Promote"))
+            ]
+        };
+        panels.OnTrackedEdit = () =>
+            panels.Probe[member.MemberId] = LiveMember.InGuild(DateTimeOffset.UtcNow.AddMinutes(1));
+
+        await Service(panels).ReconcileGuildAsync(GuildId);
+
+        GuildMember loaded = (await _db.Find<GuildMember>().OneAsync(member.ID))!;
+        loaded.Status.Should().Be(MemberStatus.LeftVoluntarily);
+        loaded.Application.Should().NotBeNull();
+        panels.BanChecks.Should().Be(0);
+    }
+
+    [Theory]
+    [InlineData(MemberStatus.LeftVoluntarily)]
+    [InlineData(MemberStatus.AutoKicked)]
+    public async Task HistoricalDepartedPanel_DoesNotProbeMembershipOrBans(MemberStatus status)
+    {
+        GuildMember member = await SeedAsync(status, messageId: null, submitted: false, memberId: 78);
+        FakePanels panels = new()
+        {
+            Messages =
+            [
+                View(78, member.ID, status.ToString(),
+                    Button(member.ID, GuildMember.StrangerCommandKick, "Kick"))
+            ]
+        };
+
+        await Service(panels).ReconcileGuildAsync(GuildId);
+
+        panels.MemberReads.Should().Be(0);
+        panels.BanChecks.Should().Be(0);
+        panels.ConfirmAbsentCalls.Should().Be(0);
+        panels.PreservedEdits.Should().Contain(edit => edit.MessageId == 78 && edit.ButtonCount == 0);
     }
 
     private StatusPanelReconciliationService Service(FakePanels panels, int pageSize = 100, int maxPages = 5) =>
@@ -1072,6 +1149,12 @@ public sealed class StatusPanelReconciliationTests(MongoFixture mongo) : IAsyncL
 
         public int PreserveFailures { get; set; }
 
+        public int MemberReads { get; private set; }
+
+        public int BanChecks { get; private set; }
+
+        public int ConfirmAbsentCalls { get; private set; }
+
         public Func<ulong, Task>? BeforeGetPanel { get; set; }
 
         public Func<ulong, Task>? BeforeProbe { get; set; }
@@ -1083,23 +1166,22 @@ public sealed class StatusPanelReconciliationTests(MongoFixture mongo) : IAsyncL
         public Task<IReadOnlyDictionary<ulong, LiveMember>> GetRosterAsync(ulong guildId, CancellationToken ct) =>
             Task.FromResult<IReadOnlyDictionary<ulong, LiveMember>>(Roster);
 
-        public Task<LiveMember> ConfirmAbsentMemberAsync(ulong guildId, ulong memberId, CancellationToken ct)
+        public Task<LiveMember> ConfirmAbsentMemberAsync(
+            ulong guildId, ulong memberId, CancellationToken ct, bool checkBan = false)
         {
-            if (UnknownMembers.Contains(memberId))
-            {
-                return Task.FromResult(LiveMember.Unknown);
-            }
-
-            return Task.FromResult(Absent.TryGetValue(memberId, out LiveMember live) ? live : LiveMember.NotInGuild());
+            ConfirmAbsentCalls++;
+            return Task.FromResult(ResolveAbsent(memberId, checkBan));
         }
 
-        public async Task<LiveMember> ProbeMemberAsync(ulong guildId, ulong memberId, CancellationToken ct)
+        public async Task<LiveMember> ProbeMemberAsync(
+            ulong guildId, ulong memberId, CancellationToken ct, bool checkBan = false)
         {
             if (BeforeProbe is not null)
             {
                 await BeforeProbe(memberId);
             }
 
+            MemberReads++;
             if (Probe.TryGetValue(memberId, out LiveMember probed))
             {
                 return probed;
@@ -1110,7 +1192,23 @@ public sealed class StatusPanelReconciliationTests(MongoFixture mongo) : IAsyncL
                 return live;
             }
 
-            return await ConfirmAbsentMemberAsync(guildId, memberId, ct);
+            return ResolveAbsent(memberId, checkBan);
+        }
+
+        private LiveMember ResolveAbsent(ulong memberId, bool checkBan)
+        {
+            if (UnknownMembers.Contains(memberId))
+            {
+                return LiveMember.Unknown;
+            }
+
+            if (!checkBan)
+            {
+                return LiveMember.NotInGuild();
+            }
+
+            BanChecks++;
+            return Absent.TryGetValue(memberId, out LiveMember live) ? live : LiveMember.NotInGuild();
         }
 
         public async Task<PanelFetch> GetPanelAsync(ulong guildId, ulong channelId, ulong messageId, CancellationToken ct)
