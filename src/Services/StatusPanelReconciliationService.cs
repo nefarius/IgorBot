@@ -104,6 +104,19 @@ internal sealed class StatusPanelReconciliationService(
         List<GuildMember> tracked = await db.Find<GuildMember>()
             .Match(member => member.GuildId == config.GuildId && member.Application != null)
             .ExecuteAsync(ct);
+        // Hand off before unlinking: a restart between the two passes must not lose a panel
+        // behind the history cursor. Persist the whole batch without advancing the scan.
+        if (tracked.Count > 0 && config.StrangerStatusChannelId != 0)
+        {
+            string key = $"{config.GuildId}-{config.StrangerStatusChannelId}";
+            StatusPanelReconciliationState? state = await db.Find<StatusPanelReconciliationState>().OneAsync(key, ct);
+            HashSet<ulong> pending = new(state?.WatchMessageIds ?? []);
+            pending.UnionWith(tracked.Where(m => m.Application?.ChannelId == config.StrangerStatusChannelId)
+                .Select(m => m.Application!.MessageId));
+            await SaveCursorAsync(state, config, new PanelScanCursor(
+                state?.BacklogScanComplete ?? false, state?.BacklogBeforeMessageId, state?.HighWaterMessageId ?? 0), pending);
+        }
+
         int changes = 0;
         HashSet<ulong> watch = [];
         foreach (GuildMember member in tracked)
@@ -115,6 +128,7 @@ internal sealed class StatusPanelReconciliationService(
             }
 
             ulong messageId = member.Application.MessageId;
+            bool inHistoryChannel = member.Application.ChannelId == config.StrangerStatusChannelId;
             try
             {
                 TrackedPass pass = await ReconcileOneTrackedAsync(config, member, roster, ct);
@@ -123,7 +137,7 @@ internal sealed class StatusPanelReconciliationService(
                     handled.Add(messageId);
                 }
 
-                if (pass.WatchMessage)
+                if (pass.WatchMessage && inHistoryChannel)
                 {
                     watch.Add(messageId);
                 }
@@ -142,7 +156,10 @@ internal sealed class StatusPanelReconciliationService(
                 // The application link may already have been cleared. Remember the message so a later
                 // run can revisit it after history moves the cursor past it.
                 handled.Add(messageId);
-                watch.Add(messageId);
+                if (inHistoryChannel)
+                {
+                    watch.Add(messageId);
+                }
                 logger.LogError(ex, "Failed to reconcile tracked status panel for {MemberId}", member.ID);
             }
         }
@@ -260,35 +277,9 @@ internal sealed class StatusPanelReconciliationService(
             return new TrackedPass(true, false, true);
         }
 
-        if (decision.Disposition == PanelDisposition.ReplaceButtons)
-        {
-            // A panel from an earlier Discord stay is cleared in place. The widget rebuild would
-            // put member actions back, and it must not delete the application those roles do not own.
-            LiveMember probed = await client.ProbeMemberAsync(config.GuildId, member.MemberId, ct);
-            PanelReconciliationDecision again = StatusPanelReconciliationPolicy.DecideTracked(
-                member, fetch.Panel, probed, config.StrangerRoleId, config.MemberRoleId);
-            if (again.Disposition == PanelDisposition.Retry)
-            {
-                return new TrackedPass(true, false, true);
-            }
-
-            if (again.Disposition == PanelDisposition.ReplaceButtons)
-            {
-                PanelEditResult edited = await client.EditPreservingEmbedsAsync(
-                    config.GuildId, application.ChannelId, application.MessageId, again.Buttons, ct);
-                if (edited == PanelEditResult.Unavailable)
-                {
-                    return new TrackedPass(true, false, true);
-                }
-
-                return new TrackedPass(true, edited == PanelEditResult.Edited, false);
-            }
-
-            decision = again;
-        }
-
         bool redraw = decision.Disposition == PanelDisposition.RedrawTracked;
-        bool work = redraw || decision.Detach || decision.TransitionTo is not null || decision.DisableAutoKick;
+        bool work = redraw || decision.Disposition == PanelDisposition.ReplaceButtons ||
+                    decision.Detach || decision.TransitionTo is not null || decision.DisableAutoKick;
         if (!work)
         {
             return new TrackedPass(true, false, true);
@@ -320,8 +311,12 @@ internal sealed class StatusPanelReconciliationService(
                     fresh, fetch.Panel, probed, config.StrangerRoleId, config.MemberRoleId);
                 if (again.Disposition == PanelDisposition.ReplaceButtons)
                 {
-                    // The roster still described the previous stay. Clear the buttons here; the widget
-                    // rebuild would put member actions back and must not delete this application.
+                    // Preserve the embed for stale stays and interrupted moderator removals.
+                    // Never restore a retry in a former status channel.
+                    if (again.Buttons.Count > 0 && application.ChannelId != config.StrangerStatusChannelId)
+                    {
+                        return null;
+                    }
                     PanelEditResult edited = await client.EditPreservingEmbedsAsync(
                         config.GuildId, application.ChannelId, application.MessageId, again.Buttons, ct);
                     if (edited != PanelEditResult.Edited)
@@ -386,6 +381,7 @@ internal sealed class StatusPanelReconciliationService(
             state?.BacklogBeforeMessageId,
             state?.HighWaterMessageId ?? 0);
         HashSet<ulong> watch = new(state?.WatchMessageIds ?? []);
+        watch.ExceptWith(handled);
         watch.UnionWith(watchSeed);
         int edits = await RevisitWatchedAsync(config, roster, handled, watch, ct);
         state = await SaveCursorAsync(state, config, cursor, watch);

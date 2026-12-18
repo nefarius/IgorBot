@@ -501,6 +501,29 @@ public sealed class StatusPanelReconciliationPolicyTests
     }
 
     [Fact]
+    public void DecideTracked_InterruptedBanRestoresOnlyBanForTheSameStay()
+    {
+        GuildMember member = Member(MemberStatus.BannedByModerator, App());
+        StatusPanelView panel = Panel(member.ID, nameof(MemberStatus.QuestionnaireSubmitted),
+            Button(member.ID, GuildMember.StrangerCommandKick, "Kick", disabled: true),
+            Button(member.ID, GuildMember.StrangerCommandBan, "Ban", disabled: true),
+            Button(App().ID, StrangerApplicationEmbed.StrangerCommandPromote, "Promote", disabled: true));
+
+        PanelReconciliationDecision retry = StatusPanelReconciliationPolicy.DecideTracked(
+            member, panel, LiveMember.InGuild(StrangerRole), StrangerRole, MemberRole);
+        retry.Detach.Should().BeFalse();
+        retry.Buttons.SelectMany(row => row).Should().ContainSingle()
+            .Which.Should().Be(new ModerationButton(ModerationButtonStyle.Danger,
+                $"strangers|{member.ID}|ban", "Ban", true));
+
+        PanelReconciliationDecision rejoined = StatusPanelReconciliationPolicy.DecideTracked(
+            member, panel, LiveMember.InGuild(panel.CreatedAt.AddSeconds(1), StrangerRole), StrangerRole, MemberRole);
+        rejoined.Disposition.Should().Be(PanelDisposition.ReplaceButtons);
+        rejoined.Buttons.Should().BeEmpty();
+        rejoined.Detach.Should().BeFalse();
+    }
+
+    [Fact]
     public void DecideTracked_UnconfirmedRemoval_KeepsTheApplicationWhileTheMemberIsPresent()
     {
         GuildMember member = Member(MemberStatus.AutoKicked, App());

@@ -197,6 +197,18 @@ internal static class StatusPanelReconciliationPolicy
         // An unknown lookup is not confirmation, so it must not detach these records.
         if (IsUnconfirmedRemoval(member.Status) && live.Membership != LiveMembership.NotInGuild)
         {
+            if (live.Membership == LiveMembership.InGuild &&
+                UnfinishedRemovalAction(member.Status) is string action)
+            {
+                if (PanelPredatesJoin(panel, member) || PanelPredatesDiscordJoin(panel.CreatedAt, live.JoinedAt))
+                {
+                    return ButtonsOrSkip(panel, []);
+                }
+
+                // A restart may have left the busy mirror disabled. Only a moderator can retry.
+                return ButtonsOrSkip(panel, KeepMemberActions(panel, member.ID, action));
+            }
+
             return Retry();
         }
 
@@ -538,6 +550,11 @@ internal static class StatusPanelReconciliationPolicy
             strangerRoleId == 0 || memberRoleId == 0 || strangerRoleId == memberRoleId)
         {
             return false;
+        }
+
+        if (live.HasRole(strangerRoleId) && live.HasRole(memberRoleId))
+        {
+            return true;
         }
 
         if (member.Status == MemberStatus.FullMember && !live.HasRole(memberRoleId))

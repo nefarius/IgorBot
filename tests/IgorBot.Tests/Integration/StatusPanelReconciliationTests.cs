@@ -673,10 +673,13 @@ public sealed class StatusPanelReconciliationTests(MongoFixture mongo) : IAsyncL
         state.WatchMessageIds.Should().Contain(15UL).And.NotContain(14UL);
     }
 
-    [Fact]
-    public async Task HistoryScan_LeavesTheButtonDisabledWhileTheRemovalIsStillRunning()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task HistoryScan_LeavesTheButtonDisabledWhileTheRemovalIsStillRunning(bool linked)
     {
-        GuildMember member = await SeedAsync(MemberStatus.KickedByModerator, messageId: null, submitted: false, memberId: 71);
+        GuildMember member = await SeedAsync(MemberStatus.KickedByModerator, messageId: linked ? 71UL : null,
+            submitted: false, memberId: 71);
         FakePanels panels = new()
         {
             Roster = { [member.MemberId] = LiveMember.InGuild() },
@@ -703,7 +706,11 @@ public sealed class StatusPanelReconciliationTests(MongoFixture mongo) : IAsyncL
         }
 
         await Service(panels).ReconcileGuildAsync(GuildId);
-        panels.PreservedEdits.Should().ContainSingle().Which.MessageId.Should().Be(71);
+        panels.PreservedEdits.Should().ContainSingle().Which.Should().Be(new PreservedEdit(71, 1));
+        if (linked)
+        {
+            (await _db.Find<GuildMember>().OneAsync(member.ID))!.Application!.MessageId.Should().Be(71);
+        }
     }
 
     [Fact]
@@ -843,6 +850,50 @@ public sealed class StatusPanelReconciliationTests(MongoFixture mongo) : IAsyncL
         retried.Application!.QuestionnaireSubmittedAt.Should().Be(member.Application!.QuestionnaireSubmittedAt);
         retried.Status.Should().Be(MemberStatus.QuestionnaireSubmitted);
         panels.TrackedEdits.Should().ContainSingle().Which.IncludeApplicationActions.Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task TrackedPromotion_BothRolesDuringEditKeepSubmissionUntilPromotionCompletes()
+    {
+        GuildMember member = await SeedAsync(MemberStatus.QuestionnaireSubmitted, 96, submitted: true);
+        FakePanels panels = new()
+        {
+            Roster = { [member.MemberId] = LiveMember.InGuild(MemberRole) },
+            Messages = [View(96, member.ID, nameof(MemberStatus.QuestionnaireSubmitted),
+                Button(ApplicationId(96), StrangerApplicationEmbed.StrangerCommandPromote, "Promote"))]
+        };
+        panels.OnTrackedEdit = () => panels.Probe[member.MemberId] = LiveMember.InGuild(StrangerRole, MemberRole);
+        await Service(panels).ReconcileGuildAsync(GuildId);
+        (await _db.Find<GuildMember>().OneAsync(member.ID))!.Application!.MessageId.Should().Be(96);
+
+        panels.OnTrackedEdit = null;
+        panels.Probe.Clear();
+        await Service(panels).ReconcileGuildAsync(GuildId);
+        (await _db.Find<GuildMember>().OneAsync(member.ID))!.Application.Should().BeNull();
+    }
+
+    [Fact]
+    public async Task TrackedPromotion_WatchesPanelBeforeLosingTheLinkBehindTheCursor()
+    {
+        FakePanels panels = new() { Messages = [View(100, "missing", nameof(MemberStatus.FullMember))] };
+        await Service(panels).ReconcileGuildAsync(GuildId);
+        GuildMember member = await SeedAsync(MemberStatus.QuestionnaireSubmitted, 98, submitted: true);
+        panels.Roster[member.MemberId] = LiveMember.InGuild(MemberRole);
+        panels.Messages.Add(View(98, member.ID, nameof(MemberStatus.QuestionnaireSubmitted),
+            Button(member.ID, GuildMember.StrangerCommandKick, "Kick")));
+        using CancellationTokenSource stop = new();
+        panels.OnTrackedEdit = stop.Cancel;
+        Func<Task> run = () => Service(panels).ReconcileGuildAsync(GuildId, stop.Token);
+        await run.Should().ThrowAsync<OperationCanceledException>();
+        (await _db.Find<GuildMember>().OneAsync(member.ID))!.Application.Should().BeNull();
+        StatusPanelReconciliationState state =
+            (await _db.Find<StatusPanelReconciliationState>().OneAsync($"{GuildId}-{ChannelId}"))!;
+        state.HighWaterMessageId.Should().Be(100);
+        state.WatchMessageIds.Should().Contain(98UL);
+
+        panels.Roster.Clear();
+        await Service(panels).ReconcileGuildAsync(GuildId);
+        panels.PreservedEdits.Should().Contain(new PreservedEdit(98, 0));
     }
 
     [Fact]
