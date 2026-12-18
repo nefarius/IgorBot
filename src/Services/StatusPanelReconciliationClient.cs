@@ -44,6 +44,9 @@ internal interface IStatusPanelReconciliationClient
 
     Task<LiveMember> ConfirmAbsentMemberAsync(ulong guildId, ulong memberId, CancellationToken ct);
 
+    /// <summary>Live guild read that ignores the roster snapshot from the start of the run.</summary>
+    Task<LiveMember> ProbeMemberAsync(ulong guildId, ulong memberId, CancellationToken ct);
+
     Task<PanelFetch> GetPanelAsync(ulong guildId, ulong channelId, ulong messageId, CancellationToken ct);
 
     Task<PanelPage> GetLatestPanelsAsync(ulong guildId, ulong channelId, int limit, CancellationToken ct);
@@ -52,11 +55,9 @@ internal interface IStatusPanelReconciliationClient
 
     Task<PanelPage> GetPanelsAfterAsync(ulong guildId, ulong channelId, ulong afterId, int limit, CancellationToken ct);
 
-    /// <summary>Returns <see langword="false"/> when the panel message no longer exists.</summary>
-    Task<bool> EditTrackedAsync(GuildMember member, bool includeApplicationActions, CancellationToken ct);
+    Task<PanelEditResult> EditTrackedAsync(GuildMember member, bool includeApplicationActions, CancellationToken ct);
 
-    /// <summary>Returns <see langword="false"/> when the panel message no longer exists.</summary>
-    Task<bool> EditPreservingEmbedsAsync(
+    Task<PanelEditResult> EditPreservingEmbedsAsync(
         ulong guildId,
         ulong channelId,
         ulong messageId,
@@ -85,9 +86,16 @@ internal sealed class DiscordStatusPanelReconciliationClient(DiscordClient disco
         return roster;
     }
 
-    public async Task<LiveMember> ConfirmAbsentMemberAsync(ulong guildId, ulong memberId, CancellationToken ct)
+    public Task<LiveMember> ConfirmAbsentMemberAsync(ulong guildId, ulong memberId, CancellationToken ct) =>
+        ReadMemberAsync(discord.Guilds[guildId], memberId, ct);
+
+    public Task<LiveMember> ProbeMemberAsync(ulong guildId, ulong memberId, CancellationToken ct) =>
+        discord.Guilds.TryGetValue(guildId, out DiscordGuild? guild)
+            ? ReadMemberAsync(guild, memberId, ct)
+            : Task.FromResult(LiveMember.Unknown);
+
+    private async Task<LiveMember> ReadMemberAsync(DiscordGuild guild, ulong memberId, CancellationToken ct)
     {
-        DiscordGuild guild = discord.Guilds[guildId];
         await WaitAsync(ct);
         try
         {
@@ -159,17 +167,23 @@ internal sealed class DiscordStatusPanelReconciliationClient(DiscordClient disco
         ulong guildId, ulong channelId, ulong afterId, int limit, CancellationToken ct) =>
         ReadPageAsync(guildId, channelId, ct, channel => channel.GetMessagesAfterAsync(afterId, limit, ct));
 
-    public async Task<bool> EditTrackedAsync(GuildMember member, bool includeApplicationActions, CancellationToken ct)
+    public async Task<PanelEditResult> EditTrackedAsync(
+        GuildMember member, bool includeApplicationActions, CancellationToken ct)
     {
-        if (member.Application is null || !discord.Guilds.TryGetValue(member.GuildId, out DiscordGuild? guild))
+        if (member.Application is null)
         {
-            return false;
+            return PanelEditResult.Missing;
+        }
+
+        if (!discord.Guilds.TryGetValue(member.GuildId, out DiscordGuild? guild))
+        {
+            return PanelEditResult.Unavailable;
         }
 
         DiscordChannel? channel = await ResolveChannelAsync(guild, member.Application.ChannelId, ct);
         if (channel is null)
         {
-            return false;
+            return PanelEditResult.Missing;
         }
 
         try
@@ -178,15 +192,19 @@ internal sealed class DiscordStatusPanelReconciliationClient(DiscordClient disco
             DiscordMessage message = await channel.GetMessageAsync(member.Application.MessageId);
             await WaitAsync(ct);
             await message.ModifyAsync(member.BuildApplicationWidgetMessage(discord, includeApplicationActions));
-            return true;
+            return PanelEditResult.Edited;
         }
         catch (NotFoundException)
         {
-            return false;
+            return PanelEditResult.Missing;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return PanelEditResult.Unavailable;
         }
     }
 
-    public async Task<bool> EditPreservingEmbedsAsync(
+    public async Task<PanelEditResult> EditPreservingEmbedsAsync(
         ulong guildId,
         ulong channelId,
         ulong messageId,
@@ -195,13 +213,13 @@ internal sealed class DiscordStatusPanelReconciliationClient(DiscordClient disco
     {
         if (!discord.Guilds.TryGetValue(guildId, out DiscordGuild? guild))
         {
-            return false;
+            return PanelEditResult.Unavailable;
         }
 
         DiscordChannel? channel = await ResolveChannelAsync(guild, channelId, ct);
         if (channel is null)
         {
-            return false;
+            return PanelEditResult.Missing;
         }
 
         DiscordMessage message;
@@ -212,7 +230,11 @@ internal sealed class DiscordStatusPanelReconciliationClient(DiscordClient disco
         }
         catch (NotFoundException)
         {
-            return false;
+            return PanelEditResult.Missing;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return PanelEditResult.Unavailable;
         }
 
         DiscordMessageBuilder builder = new();
@@ -235,11 +257,15 @@ internal sealed class DiscordStatusPanelReconciliationClient(DiscordClient disco
         {
             await WaitAsync(ct);
             await message.ModifyAsync(builder);
-            return true;
+            return PanelEditResult.Edited;
         }
         catch (NotFoundException)
         {
-            return false;
+            return PanelEditResult.Missing;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return PanelEditResult.Unavailable;
         }
     }
 

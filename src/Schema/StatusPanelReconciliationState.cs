@@ -6,8 +6,9 @@ using MongoDB.Entities;
 namespace IgorBot.Schema;
 
 /// <summary>
-///     Durable per-guild cursor for the stranger-status channel scan. The backlog walks history once;
-///     later runs only read messages newer than <see cref="HighWaterMessageId"/>.
+///     Durable per-guild cursor for the stranger-status channel scan. The backlog walks history once.
+///     Later runs read messages newer than <see cref="HighWaterMessageId"/> and re-check
+///     <see cref="WatchMessageIds"/>, which still depend on live membership.
 /// </summary>
 internal sealed class StatusPanelReconciliationState : IEntity
 {
@@ -27,6 +28,13 @@ internal sealed class StatusPanelReconciliationState : IEntity
 
     /// <summary>Newest message ID that has been fully evaluated. Forward scans fetch messages after this ID.</summary>
     public ulong HighWaterMessageId { get; set; }
+
+    /// <summary>
+    ///     Panels behind the high-water mark that a later run must evaluate again: member-action buttons that
+    ///     stay valid only while the member is still in the guild, and messages that were the live application
+    ///     when last scanned so a rejoin cannot leave them behind the cursor.
+    /// </summary>
+    public List<ulong> WatchMessageIds { get; set; } = [];
 
     /// <summary>UTC timestamp of the last cursor write.</summary>
     public DateTime LastReconciledAt { get; set; } = DateTime.UtcNow;

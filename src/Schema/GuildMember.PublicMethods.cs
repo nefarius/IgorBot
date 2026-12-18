@@ -810,13 +810,14 @@ internal sealed partial class GuildMember
     /// <summary>
     ///     Reloads this member under the widget gate and applies a startup reconciliation to the application message
     ///     <paramref name="messageId"/>. A concurrent rejoin that attached a different widget is left untouched.
-    ///     <paramref name="edit"/> returns <see langword="false"/> when the Discord message is already gone.
+    ///     <paramref name="edit"/> returns <see cref="PanelEditResult.Missing"/> when the Discord message is gone
+    ///     and <see cref="PanelEditResult.Unavailable"/> when the edit must be retried without retiring the application.
     /// </summary>
     internal async Task<TrackedWidgetReconcileResult> ReconcileTrackedWidgetAsync(
         DB db,
         ulong messageId,
         TrackedWidgetReconciliation instruction,
-        Func<GuildMember, bool, Task<bool>> edit)
+        Func<GuildMember, bool, Task<PanelEditResult>> edit)
     {
         TrackedWidgetReconcileResult result = TrackedWidgetReconcileResult.Superseded;
         await WithApplicationWidgetGateAsync(async () =>
@@ -831,7 +832,14 @@ internal sealed partial class GuildMember
             if (step.TransitionTo is MemberStatus next && source.Status != next)
             {
                 MemberStatus before = source.Status;
-                if (!await source.TryTransitionAsync(db, next, step.TransitionFrom, step.TransitionReason))
+                // The application message must still be the one this pass observed. A rejoin clears it
+                // and sets Status back to New, which is also a legal source for these transitions.
+                if (!await source.TryTransitionAsync(
+                        db,
+                        next,
+                        step.TransitionFrom,
+                        step.TransitionReason,
+                        extraMatch: filters => filters.Eq(member => member.Application!.MessageId, messageId)))
                 {
                     GuildMember? fresh = await db.Find<GuildMember>().OneAsync(ID);
                     if (fresh?.Application?.MessageId != messageId)
@@ -867,8 +875,14 @@ internal sealed partial class GuildMember
             if (step.Redraw)
             {
                 bool includeApplicationActions = !step.Detach && source.CanShowApplicationActions && !source.HasLeftGuild;
-                bool present = await edit(source, includeApplicationActions);
-                if (!present)
+                PanelEditResult edited = await edit(source, includeApplicationActions);
+                if (edited == PanelEditResult.Unavailable)
+                {
+                    result = TrackedWidgetReconcileResult.Unavailable;
+                    return;
+                }
+
+                if (edited == PanelEditResult.Missing)
                 {
                     step = step with { Detach = true };
                 }
