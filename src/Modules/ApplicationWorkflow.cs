@@ -314,7 +314,7 @@ internal partial class ApplicationWorkflow(
         // The replaced status is the one persisted at the write, not the click's older snapshot.
         DateTime admittedStay = retainedJoinedAt ?? entry.JoinedAt;
         if (await entry.TryMarkRemovalAsync(
-                db, MemberStatus.BannedByModerator, retainedJoinedAt, args.User.ToString(), args.User.Id)
+                db, MemberStatus.BannedByModerator, admittedStay, args.User.ToString(), args.User.Id)
             is not MemberStatus previousStatus)
         {
             logger.LogWarning("Ban of {Member} by {User} rejected: status changed concurrently", member, args.User);
@@ -325,8 +325,7 @@ internal partial class ApplicationWorkflow(
 
         try
         {
-            if (retainedJoinedAt is DateTime admitted &&
-                !await RetainedStayStillMarkedAsync(entry, admitted, MemberStatus.BannedByModerator))
+            if (!await RetainedStayStillMarkedAsync(entry, admittedStay, MemberStatus.BannedByModerator))
             {
                 await RejectRejoinedBeforeRemovalAsync(args, member);
                 return;
@@ -345,7 +344,7 @@ internal partial class ApplicationWorkflow(
                 await entry.TryTransitionAsync(db, previousStatus,
                     allowedFrom: [MemberStatus.BannedByModerator],
                     reason: $"rollback after failed ban by {args.User}", actorId: args.User.Id,
-                    extraMatch: StayMatch(retainedJoinedAt));
+                    extraMatch: StayMatch(admittedStay));
             }
             catch (Exception rollbackEx)
             {
@@ -388,7 +387,7 @@ internal partial class ApplicationWorkflow(
         // The replaced status is the one persisted at the write, not the click's older snapshot.
         DateTime admittedStay = retainedJoinedAt ?? entry.JoinedAt;
         if (await entry.TryMarkRemovalAsync(
-                db, MemberStatus.KickedByModerator, retainedJoinedAt, args.User.ToString(), args.User.Id)
+                db, MemberStatus.KickedByModerator, admittedStay, args.User.ToString(), args.User.Id)
             is not MemberStatus previousStatus)
         {
             logger.LogWarning("Kick of {Member} by {User} rejected: status changed concurrently", member, args.User);
@@ -399,8 +398,7 @@ internal partial class ApplicationWorkflow(
 
         try
         {
-            if (retainedJoinedAt is DateTime admitted &&
-                !await RetainedStayStillMarkedAsync(entry, admitted, MemberStatus.KickedByModerator))
+            if (!await RetainedStayStillMarkedAsync(entry, admittedStay, MemberStatus.KickedByModerator))
             {
                 await RejectRejoinedBeforeRemovalAsync(args, member);
                 return;
@@ -419,7 +417,7 @@ internal partial class ApplicationWorkflow(
                 await entry.TryTransitionAsync(db, previousStatus,
                     allowedFrom: [MemberStatus.KickedByModerator],
                     reason: $"rollback after failed kick by {args.User}", actorId: args.User.Id,
-                    extraMatch: StayMatch(retainedJoinedAt));
+                    extraMatch: StayMatch(admittedStay));
             }
             catch (Exception rollbackEx)
             {

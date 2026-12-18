@@ -458,6 +458,18 @@ public sealed class StatusPanelReconciliationPolicyTests
     }
 
     [Fact]
+    public async Task MemberRemovalFlight_AnnouncementStaysInFlightOnceItIsClaimed()
+    {
+        const string memberId = "flight-announce";
+        MemberRemovalFlight.Announce(memberId);
+        MemberRemovalFlight.IsInFlight(memberId).Should().BeTrue();
+        await MemberRemovalFlight.EnterAsync(memberId);
+        MemberRemovalFlight.IsInFlight(memberId).Should().BeTrue();
+        MemberRemovalFlight.Exit(memberId);
+        MemberRemovalFlight.IsInFlight(memberId).Should().BeFalse();
+    }
+
+    [Fact]
     public void FailedRemoval_RestoresTheStatusTheMarkReplaced()
     {
         GuildMember resumed = Member(MemberStatus.KickedByModerator);

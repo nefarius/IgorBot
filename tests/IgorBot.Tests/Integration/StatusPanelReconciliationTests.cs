@@ -725,6 +725,34 @@ public sealed class StatusPanelReconciliationTests(MongoFixture mongo) : IAsyncL
     }
 
     [Fact]
+    public async Task RemovalMark_DoesNotMarkARejoinedStayFromALinkedClick()
+    {
+        GuildMember member = await SeedAsync(
+            MemberStatus.Onboarding, messageId: 93, submitted: false, memberId: 93);
+        DateTime admitted = member.JoinedAt;
+        (await member.TryTransitionAsync(_db, MemberStatus.QuestionnaireSubmitted, reason: "same stay"))
+            .Should().BeTrue();
+
+        MemberStatus? sameStay = await member.TryMarkRemovalAsync(
+            _db, MemberStatus.KickedByModerator, admitted, reason: "linked click", actorId: null);
+        sameStay.Should().Be(MemberStatus.QuestionnaireSubmitted);
+
+        (await member.TryTransitionAsync(
+            _db,
+            MemberStatus.QuestionnaireSubmitted,
+            allowedFrom: [MemberStatus.KickedByModerator],
+            reason: "restore")).Should().BeTrue();
+        (await member.ReactivateAsync(_db)).Should().BeTrue();
+
+        MemberStatus? rejoined = await member.TryMarkRemovalAsync(
+            _db, MemberStatus.KickedByModerator, admitted, reason: "linked click", actorId: null);
+        rejoined.Should().BeNull();
+        GuildMember loaded = (await _db.Find<GuildMember>().OneAsync(member.ID))!;
+        loaded.Status.Should().Be(MemberStatus.New);
+        loaded.JoinedAt.Should().NotBe(admitted);
+    }
+
+    [Fact]
     public async Task StatusTransition_RequiresTheObservedApplicationMessage()
     {
         GuildMember member = await SeedAsync(MemberStatus.Onboarding, messageId: 90, submitted: false);

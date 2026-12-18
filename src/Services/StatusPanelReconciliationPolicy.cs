@@ -779,8 +779,18 @@ internal static class MemberRemovalFlight
             await WaitAsync(slot);
             try
             {
-                ConsumeAnnouncement(slot);
-                slot.Count++;
+                // Pending and Count change together. A reader must not see the announcement
+                // gone before the claim is counted, or reconciliation can turn the button back on.
+                lock (Sync)
+                {
+                    if (slot.Pending > 0)
+                    {
+                        slot.Pending--;
+                        slot.References--;
+                    }
+
+                    slot.Count++;
+                }
             }
             finally
             {
@@ -899,22 +909,6 @@ internal static class MemberRemovalFlight
         lock (Sync)
         {
             slot.Waiters = Math.Max(0, slot.Waiters - 1);
-        }
-    }
-
-    /// <summary>Turns one <see cref="Announce"/> into the reference the announcement was holding.</summary>
-    private static void ConsumeAnnouncement(Slot slot)
-    {
-        lock (Sync)
-        {
-            if (slot.Pending <= 0)
-            {
-                return;
-            }
-
-            slot.Pending--;
-            slot.References--;
-            // The caller still holds its own reference, so this cannot be the last one.
         }
     }
 
