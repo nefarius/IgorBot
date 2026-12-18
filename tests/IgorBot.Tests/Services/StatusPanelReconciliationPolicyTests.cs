@@ -243,6 +243,22 @@ public sealed class StatusPanelReconciliationPolicyTests
     }
 
     [Fact]
+    public void DecideTracked_UnconfirmedRemoval_KeepsTheApplicationWhileTheMemberIsPresent()
+    {
+        GuildMember member = Member(MemberStatus.AutoKicked, App());
+        StatusPanelView panel = Panel(member.ID, nameof(MemberStatus.AutoKicked),
+            Button(App().ID, StrangerApplicationEmbed.StrangerCommandPromote, "Promote"));
+
+        StatusPanelReconciliationPolicy.DecideTracked(member, panel, LiveMember.InGuild(StrangerRole), StrangerRole, MemberRole)
+            .Disposition.Should().Be(PanelDisposition.Retry);
+
+        PanelReconciliationDecision gone = StatusPanelReconciliationPolicy.DecideTracked(
+            member, panel, LiveMember.NotInGuild(), StrangerRole, MemberRole);
+        gone.Detach.Should().BeTrue();
+        gone.Disposition.Should().Be(PanelDisposition.RedrawTracked);
+    }
+
+    [Fact]
     public void DecideDetached_UnpublishedApplicantPanel_WaitsForTheApplicationLink()
     {
         GuildMember applicant = Member(MemberStatus.Onboarding);
@@ -251,6 +267,8 @@ public sealed class StatusPanelReconciliationPolicyTests
 
         StatusPanelReconciliationPolicy.DecideDetached(applicant, fresh, LiveMember.InGuild(StrangerRole))
             .Disposition.Should().Be(PanelDisposition.Retry);
+        StatusPanelReconciliationPolicy.DecideDetached(applicant, fresh, LiveMember.NotInGuild())
+            .Disposition.Should().Be(PanelDisposition.ReplaceButtons);
 
         StatusPanelView settled = fresh with { CreatedAt = DateTimeOffset.UtcNow - StatusPanelReconciliationPolicy.UnpublishedPanelGrace - TimeSpan.FromSeconds(1) };
         StatusPanelReconciliationPolicy.DecideDetached(applicant, settled, LiveMember.InGuild(StrangerRole))

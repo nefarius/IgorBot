@@ -185,6 +185,14 @@ internal static class StatusPanelReconciliationPolicy
             return Skip(detach: false);
         }
 
+        // Kick, ban, auto-kick, and honeypot record the departure before Discord confirms it, then roll the
+        // status back if the member is still present. While Discord still shows them in the guild, leave the
+        // application for that workflow. An unknown lookup still finishes a recorded departure.
+        if (IsUnconfirmedRemoval(member.Status) && live.Membership == LiveMembership.InGuild)
+        {
+            return Retry();
+        }
+
         if (live.Membership == LiveMembership.Unknown)
         {
             // A recorded departure does not need Discord to confirm the buttons are impossible.
@@ -294,7 +302,8 @@ internal static class StatusPanelReconciliationPolicy
 
         // The widget is posted before the application link is stored. A brand-new panel for an applicant
         // who has no link yet is still being published, so leave its buttons for the next pass.
-        if (member is { CanShowApplicationActions: true, IsInGuild: true, Application: null } &&
+        if (live.Membership == LiveMembership.InGuild &&
+            member is { CanShowApplicationActions: true, Application: null } &&
             panel.CreatedAt > DateTimeOffset.UtcNow - UnpublishedPanelGrace)
         {
             return Retry();
@@ -434,6 +443,10 @@ internal static class StatusPanelReconciliationPolicy
             member.Application?.QuestionnaireSubmittedAt.HasValue ?? false,
             autoKickEnabled);
     }
+
+    private static bool IsUnconfirmedRemoval(MemberStatus status) =>
+        status is MemberStatus.AutoKicked or MemberStatus.KickedByModerator
+            or MemberStatus.BannedByModerator or MemberStatus.BannedByHoneypot;
 
     private static bool IsDeparture(MemberStatus status) =>
         status is MemberStatus.LeftVoluntarily or MemberStatus.KickedByModerator or MemberStatus.KickedExternally
