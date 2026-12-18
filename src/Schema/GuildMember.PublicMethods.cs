@@ -959,10 +959,10 @@ internal sealed partial class GuildMember
                         extraMatch: filters =>
                         {
                             var match = filters.Eq(member => member.Application!.MessageId, messageId);
-                            if (next == MemberStatus.QuestionnaireSubmitted)
+                            if (next is MemberStatus.QuestionnaireSubmitted or MemberStatus.Onboarding)
                             {
-                                // A later promotion or a different submission must win over recovery.
-                                match &= filters.Eq(m => m.StatusReason, StatusPanelReconciliationPolicy.PromotedWhileOfflineReason)
+                                // A later role change or a different submission must win over recovery.
+                                match &= filters.Eq(m => m.StatusReason, source.StatusReason)
                                          & filters.Eq(m => m.StatusChangedAt, source.StatusChangedAt)
                                          & filters.Eq(m => m.Application!.QuestionnaireSubmittedAt,
                                              source.Application!.QuestionnaireSubmittedAt);

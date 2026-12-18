@@ -816,18 +816,23 @@ public sealed class StatusPanelReconciliationTests(MongoFixture mongo) : IAsyncL
         loaded.JoinedAt.Should().NotBe(admitted);
     }
 
-    [Fact]
-    public async Task TrackedPromotion_KeepsTheApplicationWhenTheMemberRoleIsGoneBeforeRetirement()
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(false, false)]
+    public async Task TrackedRoleChange_RestoresTheApplicantWhenStrangerOnlyRolesReturn(bool promoted, bool submitted)
     {
-        GuildMember member = await SeedAsync(
-            MemberStatus.QuestionnaireSubmitted, messageId: 94, submitted: true, memberId: 94);
+        MemberStatus original = submitted ? MemberStatus.QuestionnaireSubmitted : MemberStatus.Onboarding;
+        MemberStatus provisional = promoted ? MemberStatus.FullMember : MemberStatus.StrangerRoleRemoved;
+        GuildMember member = await SeedAsync(original, messageId: 94, submitted: submitted, memberId: 94);
         FakePanels panels = new()
         {
-            Roster = { [member.MemberId] = LiveMember.InGuild(MemberRole) },
+            Roster = { [member.MemberId] = promoted ? LiveMember.InGuild(MemberRole) : LiveMember.InGuild() },
             Messages =
             [
-                View(94, member.ID, nameof(MemberStatus.QuestionnaireSubmitted),
-                    Button(ApplicationId(94), StrangerApplicationEmbed.StrangerCommandPromote, "Promote"))
+                View(94, member.ID, original.ToString(),
+                    Button(member.ID, GuildMember.StrangerCommandKick, "Kick"))
             ]
         };
         panels.OnTrackedEdit = () => panels.Probe[member.MemberId] = LiveMember.InGuild(StrangerRole);
@@ -835,12 +840,12 @@ public sealed class StatusPanelReconciliationTests(MongoFixture mongo) : IAsyncL
         await Service(panels).ReconcileGuildAsync(GuildId);
 
         GuildMember loaded = (await _db.Find<GuildMember>().OneAsync(member.ID))!;
-        loaded.Status.Should().Be(MemberStatus.FullMember);
+        loaded.Status.Should().Be(provisional);
         loaded.Application.Should().NotBeNull();
 
         // A later run sees stable stranger-only roles. Screening queries QuestionnaireSubmitted.
         panels.Roster[member.MemberId] = LiveMember.InGuild(StrangerRole);
-        panels.Messages = [View(94, member.ID, nameof(MemberStatus.FullMember),
+        panels.Messages = [View(94, member.ID, provisional.ToString(),
             Button(member.ID, GuildMember.StrangerCommandKick, "Kick"),
             Button(member.ID, GuildMember.StrangerCommandBan, "Ban"))];
         panels.TrackedEdits.Clear();
@@ -848,7 +853,7 @@ public sealed class StatusPanelReconciliationTests(MongoFixture mongo) : IAsyncL
 
         GuildMember retried = (await _db.Find<GuildMember>().OneAsync(member.ID))!;
         retried.Application!.QuestionnaireSubmittedAt.Should().Be(member.Application!.QuestionnaireSubmittedAt);
-        retried.Status.Should().Be(MemberStatus.QuestionnaireSubmitted);
+        retried.Status.Should().Be(original);
         panels.TrackedEdits.Should().ContainSingle().Which.IncludeApplicationActions.Should().BeTrue();
     }
 

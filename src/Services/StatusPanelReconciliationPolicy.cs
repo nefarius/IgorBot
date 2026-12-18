@@ -288,15 +288,17 @@ internal static class StatusPanelReconciliationPolicy
             includeApplicationActions = true;
         }
         else if (inGuild && rolesConfigured && live.HasRole(strangerRoleId) && !live.HasRole(memberRoleId) &&
-                 member.Status == MemberStatus.FullMember && member.Application.QuestionnaireSubmittedAt.HasValue &&
-                 member.StatusReason == PromotedWhileOfflineReason &&
-                 member.StatusHistory.LastOrDefault() is
-                     { From: MemberStatus.QuestionnaireSubmitted, To: MemberStatus.FullMember, Reason: PromotedWhileOfflineReason })
+                 member.StatusHistory.LastOrDefault() is { } last &&
+                 last.To == member.Status && last.Reason == member.StatusReason &&
+                 (last.To, last.Reason) is (MemberStatus.FullMember, PromotedWhileOfflineReason)
+                     or (MemberStatus.StrangerRoleRemoved, StrangerRoleRemovedReason) &&
+                 last.From == (member.Application.QuestionnaireSubmittedAt.HasValue
+                     ? MemberStatus.QuestionnaireSubmitted : MemberStatus.Onboarding))
         {
-            // Undo only our own provisional promotion. A moderator's promotion still needs manual repair.
-            transition = status = MemberStatus.QuestionnaireSubmitted;
-            transitionFrom = [MemberStatus.FullMember];
-            reason = "reconciliation: member role withdrawn before application retirement";
+            // Only undo a provisional role change we recorded for this applicant.
+            transition = status = last.From;
+            transitionFrom = [last.To];
+            reason = "reconciliation: stranger role restored before application retirement";
             detach = false;
             includeApplicationActions = true;
         }
