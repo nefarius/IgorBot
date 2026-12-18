@@ -716,7 +716,7 @@ public sealed class StatusPanelReconciliationTests(MongoFixture mongo) : IAsyncL
         marked.StatusHistory.Should().Contain(evt =>
             evt.From == MemberStatus.FullMember && evt.To == MemberStatus.KickedByModerator);
 
-        (await marked.TryTransitionAsync(
+        (await stale.TryTransitionAsync(
             _db,
             replaced!.Value,
             allowedFrom: [MemberStatus.KickedByModerator],
@@ -750,6 +750,29 @@ public sealed class StatusPanelReconciliationTests(MongoFixture mongo) : IAsyncL
         GuildMember loaded = (await _db.Find<GuildMember>().OneAsync(member.ID))!;
         loaded.Status.Should().Be(MemberStatus.New);
         loaded.JoinedAt.Should().NotBe(admitted);
+    }
+
+    [Fact]
+    public async Task TrackedPromotion_KeepsTheApplicationWhenTheMemberRoleIsGoneBeforeRetirement()
+    {
+        GuildMember member = await SeedAsync(
+            MemberStatus.QuestionnaireSubmitted, messageId: 94, submitted: true, memberId: 94);
+        FakePanels panels = new()
+        {
+            Roster = { [member.MemberId] = LiveMember.InGuild(MemberRole) },
+            Messages =
+            [
+                View(94, member.ID, nameof(MemberStatus.QuestionnaireSubmitted),
+                    Button(ApplicationId(94), StrangerApplicationEmbed.StrangerCommandPromote, "Promote"))
+            ]
+        };
+        panels.OnTrackedEdit = () => panels.Probe[member.MemberId] = LiveMember.InGuild(StrangerRole);
+
+        await Service(panels).ReconcileGuildAsync(GuildId);
+
+        GuildMember loaded = (await _db.Find<GuildMember>().OneAsync(member.ID))!;
+        loaded.Status.Should().Be(MemberStatus.FullMember);
+        loaded.Application.Should().NotBeNull();
     }
 
     [Fact]
@@ -901,6 +924,8 @@ public sealed class StatusPanelReconciliationTests(MongoFixture mongo) : IAsyncL
 
         public Func<ulong, Task>? BeforeProbe { get; set; }
 
+        public Action? OnTrackedEdit { get; set; }
+
         public bool IsGuildAvailable(ulong guildId) => Available;
 
         public Task<IReadOnlyDictionary<ulong, LiveMember>> GetRosterAsync(ulong guildId, CancellationToken ct) =>
@@ -986,6 +1011,7 @@ public sealed class StatusPanelReconciliationTests(MongoFixture mongo) : IAsyncL
                 return Task.FromResult(PanelEditResult.Missing);
             }
 
+            OnTrackedEdit?.Invoke();
             TrackedEdits.Add(new TrackedEdit(member.ID, member.Status, includeApplicationActions));
             return Task.FromResult(PanelEditResult.Edited);
         }

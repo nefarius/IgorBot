@@ -226,7 +226,8 @@ internal sealed class StatusPanelReconciliationService(
                     }
 
                     return new TrackedWidgetReconciliation(null, null, null, false, false, true);
-                });
+                },
+                current => RolesStillAllowDetachAsync(config, current, ct));
             if (detached == TrackedWidgetReconcileResult.Deferred)
             {
                 logger.LogInformation(
@@ -348,7 +349,8 @@ internal sealed class StatusPanelReconciliationService(
                     again.DisableAutoKick,
                     againRedraw,
                     again.Detach);
-            });
+            },
+            current => RolesStillAllowDetachAsync(config, current, ct));
         if (result == TrackedWidgetReconcileResult.Applied)
         {
             logger.LogInformation(
@@ -671,6 +673,28 @@ internal sealed class StatusPanelReconciliationService(
         }
 
         watch.Remove(messageId);
+    }
+
+    /// <summary>
+    ///     The role read that justified retirement can be stale by the time the panel edit finishes.
+    ///     Ask Discord once more before deleting the application.
+    /// </summary>
+    private async Task<bool> RolesStillAllowDetachAsync(GuildConfig config, GuildMember member, CancellationToken ct)
+    {
+        LiveMember live = await client.ProbeMemberAsync(config.GuildId, member.MemberId, ct);
+        if (live.Membership == LiveMembership.Unknown)
+        {
+            return false;
+        }
+
+        if (StatusPanelReconciliationPolicy.IsUnconfirmedRemoval(member.Status) &&
+            live.Membership != LiveMembership.NotInGuild)
+        {
+            return false;
+        }
+
+        return !StatusPanelReconciliationPolicy.KeepsApplicationUntilRolesSettle(
+            member, live, config.StrangerRoleId, config.MemberRoleId);
     }
 
     private async Task<LiveMember> ResolveLiveAsync(

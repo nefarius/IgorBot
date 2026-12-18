@@ -905,7 +905,8 @@ internal sealed partial class GuildMember
         ulong messageId,
         TrackedWidgetReconciliation instruction,
         Func<GuildMember, bool, Task<PanelEditResult>> edit,
-        Func<GuildMember, Task<TrackedWidgetReconciliation?>>? refresh = null)
+        Func<GuildMember, Task<TrackedWidgetReconciliation?>>? refresh = null,
+        Func<GuildMember, Task<bool>>? confirmDetach = null)
     {
         TrackedWidgetReconcileResult result = TrackedWidgetReconcileResult.Superseded;
         await WithApplicationWidgetGateAsync(async () =>
@@ -1002,6 +1003,12 @@ internal sealed partial class GuildMember
                     }
 
                     if (current.CanShowApplicationActions && !current.HasLeftGuild)
+                    {
+                        return false;
+                    }
+
+                    // The edit can outlast the roles that justified retiring the application.
+                    if (confirmDetach is not null && !await confirmDetach(current))
                     {
                         return false;
                     }
