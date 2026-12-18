@@ -186,9 +186,9 @@ internal static class StatusPanelReconciliationPolicy
         }
 
         // Kick, ban, auto-kick, and honeypot record the departure before Discord confirms it, then roll the
-        // status back if the member is still present. While Discord still shows them in the guild, leave the
-        // application for that workflow. An unknown lookup still finishes a recorded departure.
-        if (IsUnconfirmedRemoval(member.Status) && live.Membership == LiveMembership.InGuild)
+        // status back if the member is still present. Keep the application until absence is confirmed.
+        // An unknown lookup is not confirmation, so it must not detach these records.
+        if (IsUnconfirmedRemoval(member.Status) && live.Membership != LiveMembership.NotInGuild)
         {
             return Retry();
         }
@@ -411,11 +411,13 @@ internal static class StatusPanelReconciliationPolicy
 
             if (route.Action == GuildMember.StrangerCommandKick)
             {
-                kept.Add(new ModerationButton(ModerationButtonStyle.Secondary, button.CustomId, button.Label));
+                kept.Add(new ModerationButton(
+                    ModerationButtonStyle.Secondary, button.CustomId, button.Label, !button.Disabled));
             }
             else if (route.Action == GuildMember.StrangerCommandBan)
             {
-                kept.Add(new ModerationButton(ModerationButtonStyle.Danger, button.CustomId, button.Label));
+                kept.Add(new ModerationButton(
+                    ModerationButtonStyle.Danger, button.CustomId, button.Label, !button.Disabled));
             }
         }
 

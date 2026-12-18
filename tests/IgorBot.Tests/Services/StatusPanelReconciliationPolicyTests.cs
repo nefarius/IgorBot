@@ -104,8 +104,12 @@ public sealed class StatusPanelReconciliationPolicyTests
         GuildMember kicked = Member(MemberStatus.KickedByModerator, App());
         StatusPanelView stuck = Panel(kicked.ID, nameof(MemberStatus.KickedByModerator),
             Button(App().ID, StrangerApplicationEmbed.StrangerCommandPromote, "Promote"));
+        StatusPanelReconciliationPolicy.DecideTracked(kicked, stuck, LiveMember.Unknown, StrangerRole, MemberRole)
+            .Disposition.Should().Be(PanelDisposition.Retry);
+
+        GuildMember left = Member(MemberStatus.LeftVoluntarily, App());
         PanelReconciliationDecision repaired = StatusPanelReconciliationPolicy.DecideTracked(
-            kicked, stuck, LiveMember.Unknown, StrangerRole, MemberRole);
+            left, stuck, LiveMember.Unknown, StrangerRole, MemberRole);
         repaired.Disposition.Should().Be(PanelDisposition.RedrawTracked);
         repaired.Detach.Should().BeTrue();
         repaired.Buttons.Should().BeEmpty();
@@ -293,7 +297,8 @@ public sealed class StatusPanelReconciliationPolicyTests
         decision.Disposition.Should().Be(PanelDisposition.ReplaceButtons);
         decision.Buttons.Should().ContainSingle();
         decision.Buttons[0].Select(button => button.Label).Should().Equal("Kick", "Ban");
-        decision.Buttons[0].Should().OnlyContain(button => button.Enabled);
+        decision.Buttons[0].Single(button => button.Label == "Kick").Enabled.Should().BeFalse();
+        decision.Buttons[0].Single(button => button.Label == "Ban").Enabled.Should().BeTrue();
 
         StatusPanelView clean = new(2, true, DateTimeOffset.UtcNow, member.ID, nameof(MemberStatus.FullMember),
             [[Button(member.ID, GuildMember.StrangerCommandKick, "Kick"), Button(member.ID, GuildMember.StrangerCommandBan, "Ban")]]);
