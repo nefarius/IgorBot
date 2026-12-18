@@ -243,6 +243,33 @@ internal sealed class StatusPanelReconciliationService(
             return new TrackedPass(true, false, true);
         }
 
+        if (decision.Disposition == PanelDisposition.ReplaceButtons)
+        {
+            // A panel from an earlier Discord stay is cleared in place. The widget rebuild would
+            // put member actions back, and it must not delete the application those roles do not own.
+            LiveMember probed = await client.ProbeMemberAsync(config.GuildId, member.MemberId, ct);
+            PanelReconciliationDecision again = StatusPanelReconciliationPolicy.DecideTracked(
+                member, fetch.Panel, probed, config.StrangerRoleId, config.MemberRoleId);
+            if (again.Disposition == PanelDisposition.Retry)
+            {
+                return new TrackedPass(true, false, true);
+            }
+
+            if (again.Disposition == PanelDisposition.ReplaceButtons)
+            {
+                PanelEditResult edited = await client.EditPreservingEmbedsAsync(
+                    config.GuildId, application.ChannelId, application.MessageId, again.Buttons, ct);
+                if (edited == PanelEditResult.Unavailable)
+                {
+                    return new TrackedPass(true, false, true);
+                }
+
+                return new TrackedPass(true, edited == PanelEditResult.Edited, false);
+            }
+
+            decision = again;
+        }
+
         bool redraw = decision.Disposition == PanelDisposition.RedrawTracked;
         bool work = redraw || decision.Detach || decision.TransitionTo is not null || decision.DisableAutoKick;
         if (!work)

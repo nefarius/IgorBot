@@ -211,6 +211,12 @@ internal static class StatusPanelReconciliationPolicy
             }
         }
 
+        if (PanelPredatesDiscordJoin(panel.CreatedAt, live.JoinedAt))
+        {
+            // The roles belong to a later stay. They must not promote, remove, or delete this application.
+            return ButtonsOrSkip(panel, []);
+        }
+
         MemberStatus status = member.Status;
         MemberStatus? transition = null;
         IReadOnlyCollection<MemberStatus>? transitionFrom = null;
@@ -319,7 +325,8 @@ internal static class StatusPanelReconciliationPolicy
         // who has no link yet is still being published, so leave its buttons for the next pass.
         if (live.Membership == LiveMembership.InGuild &&
             member is { CanShowApplicationActions: true, Application: null } &&
-            panel.CreatedAt > DateTimeOffset.UtcNow - UnpublishedPanelGrace)
+            panel.CreatedAt > DateTimeOffset.UtcNow - UnpublishedPanelGrace &&
+            !PanelPredatesDiscordJoin(panel.CreatedAt, live.JoinedAt))
         {
             return Retry();
         }

@@ -492,6 +492,30 @@ public sealed class StatusPanelReconciliationTests(MongoFixture mongo) : IAsyncL
     }
 
     [Fact]
+    public async Task TrackedPanel_MissedRejoin_KeepsTheApplicationAndClearsItsButtons()
+    {
+        GuildMember member = await SeedAsync(
+            MemberStatus.QuestionnaireSubmitted, messageId: 86, submitted: true, memberId: 86);
+        FakePanels panels = new()
+        {
+            Roster = { [member.MemberId] = LiveMember.InGuild(DateTimeOffset.UtcNow.AddMinutes(1)) },
+            Messages =
+            [
+                View(86, member.ID, nameof(MemberStatus.QuestionnaireSubmitted),
+                    Button(ApplicationId(86), StrangerApplicationEmbed.StrangerCommandPromote, "Promote"))
+            ]
+        };
+
+        await Service(panels).ReconcileGuildAsync(GuildId);
+
+        GuildMember loaded = (await _db.Find<GuildMember>().OneAsync(member.ID))!;
+        loaded.Status.Should().Be(MemberStatus.QuestionnaireSubmitted);
+        loaded.Application.Should().NotBeNull();
+        panels.TrackedEdits.Should().BeEmpty();
+        panels.PreservedEdits.Should().Contain(edit => edit.MessageId == 86 && edit.ButtonCount == 0);
+    }
+
+    [Fact]
     public async Task TrackedEditFailure_RemembersThePanelAfterTheCursorMovesOn()
     {
         GuildMember member = await SeedAsync(MemberStatus.Onboarding, messageId: 15, submitted: false, memberId: 15);

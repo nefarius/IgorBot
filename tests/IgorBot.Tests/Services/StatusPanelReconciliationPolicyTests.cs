@@ -167,6 +167,45 @@ public sealed class StatusPanelReconciliationPolicyTests
     }
 
     [Fact]
+    public void DecideTracked_MissedRejoin_DoesNotRetireTheLinkedApplication()
+    {
+        GuildMember member = Member(MemberStatus.QuestionnaireSubmitted, App());
+        StatusPanelView panel = Panel(member.ID, nameof(MemberStatus.QuestionnaireSubmitted),
+            Button(App().ID, StrangerApplicationEmbed.StrangerCommandPromote, "Promote")) with
+        {
+            CreatedAt = DateTimeOffset.UtcNow.AddMinutes(-30)
+        };
+
+        PanelReconciliationDecision decision = StatusPanelReconciliationPolicy.DecideTracked(
+            member, panel, LiveMember.InGuild(DateTimeOffset.UtcNow), StrangerRole, MemberRole);
+
+        decision.TransitionTo.Should().BeNull();
+        decision.Detach.Should().BeFalse();
+        decision.Disposition.Should().Be(PanelDisposition.ReplaceButtons);
+        decision.Buttons.Should().BeEmpty();
+    }
+
+    [Fact]
+    public void DecideTracked_MissedRejoin_ClearsFullMemberButtonsThatAlreadyMatch()
+    {
+        GuildMember member = Member(MemberStatus.FullMember, App());
+        StatusPanelView panel = Panel(member.ID, nameof(MemberStatus.FullMember),
+            Button(member.ID, GuildMember.StrangerCommandKick, "Kick"),
+            Button(member.ID, GuildMember.StrangerCommandBan, "Ban")) with
+        {
+            CreatedAt = DateTimeOffset.UtcNow.AddMinutes(-30)
+        };
+
+        PanelReconciliationDecision decision = StatusPanelReconciliationPolicy.DecideTracked(
+            member, panel, LiveMember.InGuild(DateTimeOffset.UtcNow, MemberRole), StrangerRole, MemberRole);
+
+        decision.TransitionTo.Should().BeNull();
+        decision.Detach.Should().BeFalse();
+        decision.Disposition.Should().Be(PanelDisposition.ReplaceButtons);
+        decision.Buttons.Should().BeEmpty();
+    }
+
+    [Fact]
     public void DecideTracked_StrangerRoleRemoved_RecordsRemoval()
     {
         GuildMember member = Member(MemberStatus.QuestionnaireSubmitted, App());
@@ -401,6 +440,14 @@ public sealed class StatusPanelReconciliationPolicyTests
         StatusPanelView settled = fresh with { CreatedAt = DateTimeOffset.UtcNow - StatusPanelReconciliationPolicy.UnpublishedPanelGrace - TimeSpan.FromSeconds(1) };
         StatusPanelReconciliationPolicy.DecideDetached(applicant, settled, LiveMember.InGuild(StrangerRole))
             .Disposition.Should().Be(PanelDisposition.ReplaceButtons);
+
+        StatusPanelView recent = fresh with { CreatedAt = DateTimeOffset.UtcNow.AddSeconds(-30) };
+        StatusPanelReconciliationPolicy.DecideDetached(
+                applicant, recent, LiveMember.InGuild(DateTimeOffset.UtcNow.AddSeconds(-10), StrangerRole))
+            .Disposition.Should().Be(PanelDisposition.ReplaceButtons);
+        StatusPanelReconciliationPolicy.DecideDetached(
+                applicant, recent, LiveMember.InGuild(recent.CreatedAt.AddSeconds(-20), StrangerRole))
+            .Disposition.Should().Be(PanelDisposition.Retry);
     }
 
     [Fact]
